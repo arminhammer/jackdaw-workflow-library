@@ -1,6 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(
-    not(all(feature = "fetch", feature = "duckdb")),
+    not(all(feature = "fetch", feature = "duckdb", feature = "slicer")),
     allow(rustdoc::broken_intra_doc_links)
 )]
 //! Reusable, composable workflows for the [Jackdaw](https://docs.rs/jackdaw-wf) durable workflow engine.
@@ -13,7 +13,8 @@
 //! | `fetch` | [`fetch`] | Multi-source, resumable HTTP(S) and local file download workflows backed by `gosh-dl`. |
 //! | `duckdb` | [`data`] | In-process `DuckDB` SQL step workflows, `@NAME@` templates, and Arrow batch streaming. |
 //! | `duckdb-bundled` | — | Compiles `DuckDB` from source instead of linking a prebuilt `libduckdb`. |
-//! | `full` | — | Enables `fetch` and `duckdb`. |
+//! | `slicer` | [`slicer`] | 3D print slicing through an `OrcaSlicer` MCP server, with G-code guards and the bundled `orca-mcp` server. |
+//! | `full` | — | Enables `fetch`, `duckdb` and `slicer`. |
 //!
 //! # Composing Workflows
 //!
@@ -37,17 +38,22 @@ pub mod data;
 #[cfg(feature = "fetch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch")))]
 pub mod fetch;
+#[cfg(feature = "slicer")]
+#[cfg_attr(docsrs, doc(cfg(feature = "slicer")))]
+pub mod slicer;
 
-#[cfg(any(feature = "fetch", feature = "duckdb"))]
+#[cfg(any(feature = "fetch", feature = "duckdb", feature = "slicer"))]
 use jackdaw::prelude::EngineBuilder;
 
 /// Registers all enabled tasks and workflows from this library onto `builder`.
-#[cfg(any(feature = "fetch", feature = "duckdb"))]
+#[cfg(any(feature = "fetch", feature = "duckdb", feature = "slicer"))]
 #[must_use]
 pub fn register(builder: EngineBuilder) -> EngineBuilder {
     #[cfg(feature = "fetch")]
     let builder = fetch::register(builder);
     #[cfg(feature = "duckdb")]
     let builder = data::register(builder);
+    #[cfg(feature = "slicer")]
+    let builder = slicer::register(builder);
     builder
 }
