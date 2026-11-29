@@ -13,6 +13,8 @@ All workflow categories are opt-in (`default = []`) so your binary only compiles
 | `duckdb-bundled` | — | `duckdb/bundled` | Compiles DuckDB from source into the binary (self-contained; ~3–15 minutes cold). |
 | `full` | `fetch`, `data` | — | Enables all workflow categories without `duckdb-bundled`. |
 
+A download that stops (killed, timed out, network error) leaves its bytes beside the destination and the next call carries on from them. A partial that fails the checksum, or that the server cannot continue, is removed and downloaded afresh. Setting `max_connections` above 1 downloads large files in segments instead, which start over after an interruption.
+
 ## Quick Start
 
 Add `jackdaw-workflow-library` to your `Cargo.toml`:
