@@ -209,7 +209,8 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --features full -- -D warnings
 
 # Run BDD scenarios, unit tests, and doc tests
-cargo test --features full --lib --doc
+cargo test --features full --lib
+cargo test --features full --doc
 cargo test --features full --test bdd
 
 # Opt-in: check a real A1 mini file, or slice with a real OrcaSlicer
