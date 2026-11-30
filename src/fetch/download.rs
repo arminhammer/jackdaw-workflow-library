@@ -9,6 +9,8 @@ use jackdaw::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::headers;
+
 /// Errors returned by [`fetch_file`] and [`FetchFile`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -60,6 +62,25 @@ pub struct FetchSpec {
     /// segments over several connections; an interrupted segmented download starts over.
     #[serde(default)]
     pub max_connections: Option<usize>,
+    /// Request headers whose values are read from environment variables, such as an API key.
+    ///
+    /// They are sent only to the origin (scheme, host and port) of the first source: a mirror or
+    /// redirect target anywhere else is asked without them. With headers, a download is always one
+    /// resumable stream, whatever `max_connections` says.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<EnvHeader>,
+}
+
+/// A request header whose value is read from an environment variable when the request is made.
+///
+/// Only the variable's name is part of a [`FetchSpec`], so the value never reaches workflow
+/// inputs or journals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvHeader {
+    /// Header name, such as `api_key`.
+    pub name: String,
+    /// Name of the environment variable that holds the header's value.
+    pub env: String,
 }
 
 const fn default_timeout_s() -> f64 {
@@ -78,6 +99,7 @@ impl FetchSpec {
             user_agent: None,
             overwrite: false,
             max_connections: None,
+            headers: Vec::new(),
         }
     }
 
@@ -85,6 +107,16 @@ impl FetchSpec {
     #[must_use]
     pub fn with_mirrors(mut self, mirrors: impl IntoIterator<Item = String>) -> Self {
         self.sources.extend(mirrors);
+        self
+    }
+
+    /// Adds a request header named `name`, with the value of the environment variable `env`.
+    #[must_use]
+    pub fn with_env_header(mut self, name: impl Into<String>, env: impl Into<String>) -> Self {
+        self.headers.push(EnvHeader {
+            name: name.into(),
+            env: env.into(),
+        });
         self
     }
 
@@ -122,7 +154,7 @@ fn local_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-fn part_path(dest: &Path) -> PathBuf {
+pub(super) fn part_path(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".part");
     PathBuf::from(os)
@@ -145,7 +177,7 @@ async fn copy_local(src: &Path, dest: &Path) -> Result<u64, FetchError> {
 }
 
 /// Why one transfer failed.
-enum Failure {
+pub(super) enum Failure {
     /// The bytes on disk cannot be carried on from: they fail the checksum, or the server has
     /// nothing past their end.
     BadPartial(FetchError),
@@ -190,9 +222,12 @@ async fn download_http(
                 spec.dest.display()
             ))
         })?;
+    // read now, at request time, so the values are never part of the spec
+    let keys = headers::resolve(&spec.headers)?;
     // A segmented download preallocates its partial and does not record which segments are done,
     // so it gets a name of its own: a single-stream call must never append to it.
-    let segmented = spec.max_connections.is_some_and(|n| n > 1);
+    // Requests with headers are always one stream (see the `headers` module).
+    let segmented = keys.is_empty() && spec.max_connections.is_some_and(|n| n > 1);
     let part_name = if segmented {
         format!("{file_name}.segmented.part")
     } else {
@@ -207,12 +242,19 @@ async fn download_http(
     }
 
     let resumed = tokio::fs::try_exists(&partial).await.unwrap_or(false);
-    let mut outcome = transfer(spec, primary, mirrors, parent, &part_name).await;
+    let run = async || {
+        if keys.is_empty() {
+            transfer(spec, primary, mirrors, parent, &part_name).await
+        } else {
+            headers::transfer(spec, &keys, primary, mirrors, &part).await
+        }
+    };
+    let mut outcome = run().await;
     if matches!(outcome, Err(Failure::BadPartial(_))) {
         remove_if_there(&partial).await?;
         // bytes left by an earlier call were the likely cause: start over once
         if resumed {
-            outcome = transfer(spec, primary, mirrors, parent, &part_name).await;
+            outcome = run().await;
             if matches!(outcome, Err(Failure::BadPartial(_))) {
                 remove_if_there(&partial).await?;
             }
@@ -232,7 +274,7 @@ async fn download_http(
     Ok(meta.len())
 }
 
-async fn remove_if_there(path: &Path) -> Result<(), FetchError> {
+pub(super) async fn remove_if_there(path: &Path) -> Result<(), FetchError> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

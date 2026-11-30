@@ -40,8 +40,17 @@ fn skipped(tags: &[String]) -> bool {
         || (has_tag(tags, "sliced_file") && std::env::var_os("JWL_SLICED_FILE").is_none())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Set while this is the only thread: the header scenarios read it as their API key.
+    unsafe { std::env::set_var(steps::headers::KEY_VAR, steps::headers::KEY) };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(run());
+}
+
+async fn run() {
     // `slicer` and `solidcraft` scenarios start this binary again as their fake servers.
     if steps::fake_slicer::run_if_requested().await
         || steps::fake_solidcraft::run_if_requested().await

@@ -17,6 +17,21 @@ All workflow categories are opt-in (`default = []`) so your binary only compiles
 
 A download that stops (killed, timed out, network error) leaves its bytes beside the destination and the next call carries on from them. A partial that fails the checksum, or that the server cannot continue, is removed and downloaded afresh. Setting `max_connections` above 1 downloads large files in segments instead, which start over after an interruption.
 
+### Request headers (API keys)
+
+A header's value is named by an environment variable and read when the request is made, so a `FetchSpec`, and the workflow journal that stores it, holds the variable's name only:
+
+```rust,ignore
+let spec = FetchSpec::new("https://api.wmata.com/gtfs/rail-gtfs-static.zip", dir.join("wmata.zip"))
+    .with_env_header("api_key", "WMATA_API_KEY");
+```
+
+In serialized form: `"headers": [{"name": "api_key", "env": "WMATA_API_KEY"}]`. A variable that is not set fails the fetch without retries, naming the variable.
+
+- Headers go only to the origin (scheme, host and port) of the first source. A mirror or a redirect target anywhere else, including an `http` to `https` upgrade, is asked without them, and a redirect chain that has left that origin never gets them back.
+- A fetch with headers is one resumable stream: `max_connections` has no effect, and a failed source is followed by the next one without retries of its own.
+- An `http://` source sends the value in clear text; use `https://`.
+
 ## Quick Start
 
 Add `jackdaw-workflow-library` to your `Cargo.toml`:
