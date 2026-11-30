@@ -1,0 +1,18 @@
+{"commands": [
+  {"command": "sketch.create", "params": {"plane": {"x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}},
+  {"command": "sketch.line", "params": {"points": [[0, 0], [40, 0], [40, 3], [3, 3], [3, 40], [0, 40]], "closed": true}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.extrude", "params": {"distance": 60, "direction": "negative", "body_name": "Bracket"}},
+  {"command": "solid.fillet", "params": {"edges": [[3, 30, 3]], "radius": 3}},
+  {"command": "sketch.create", "params": {"plane": "XY", "name": "FlatHoles"}},
+  {"command": "sketch.circle.center", "params": {"center": [28, 15], "diameter": 4}},
+  {"command": "sketch.circle.center", "params": {"center": [28, 45], "diameter": 4}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.extrude", "params": {"distance": 3, "operation": "cut"}},
+  {"command": "sketch.create", "params": {"plane": "YZ", "name": "UpHoles"}},
+  {"command": "sketch.circle.center", "params": {"center": [15, 28], "diameter": 4}},
+  {"command": "sketch.circle.center", "params": {"center": [45, 28], "diameter": 4}},
+  {"command": "sketch.finish", "params": {}},
+  {"command": "solid.extrude", "params": {"distance": 3, "operation": "cut"}},
+  {"command": "inspect.measure", "params": {}}
+]}

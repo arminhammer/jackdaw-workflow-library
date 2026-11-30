@@ -8,6 +8,9 @@
 //! - `@slow`: skipped unless `JWL_SLOW=1`
 //! - `@network`: skipped unless `JWL_NETWORK=1`
 //! - `@bundled`: skipped unless `duckdb-bundled` feature is active
+//! - `@orca`: skipped unless `JWL_ORCA=1` (runs a real `OrcaSlicer`)
+//! - `@solidcraft`: skipped unless `JWL_SOLIDCRAFT=1` (runs the real `solidcraft-cli`)
+//! - `@sliced_file`: skipped unless `JWL_SLICED_FILE` names a real sliced file
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,10 +35,19 @@ fn skipped(tags: &[String]) -> bool {
         || (has_tag(tags, "bundled") && !cfg!(feature = "duckdb-bundled"))
         || (has_tag(tags, "slow") && !enabled("JWL_SLOW"))
         || (has_tag(tags, "network") && !enabled("JWL_NETWORK"))
+        || (has_tag(tags, "orca") && !enabled("JWL_ORCA"))
+        || (has_tag(tags, "solidcraft") && !enabled("JWL_SOLIDCRAFT"))
+        || (has_tag(tags, "sliced_file") && std::env::var_os("JWL_SLICED_FILE").is_none())
 }
 
 #[tokio::main]
 async fn main() {
+    // `slicer` and `solidcraft` scenarios start this binary again as their fake servers.
+    if steps::fake_slicer::run_if_requested().await
+        || steps::fake_solidcraft::run_if_requested().await
+    {
+        return;
+    }
     let concurrency = std::env::var("BDD_SCENARIO_CONCURRENCY")
         .ok()
         .and_then(|n| n.parse().ok())
