@@ -39,3 +39,40 @@ Feature: Resumable and multi-source file fetching
     Then the batch returns 2 fetched files
     And the file "batch/a.txt" contains "alpha"
     And the file "batch/b.txt" contains "beta"
+
+  Scenario: Resume a large download that was interrupted in an earlier run
+    Given a range-capable server serving 4194304 bytes that stalls after 100000 bytes
+    When I fetch it to "out/big.bin" with a 2 second timeout
+    Then the fetch fails with a retryable error
+    When the server stops stalling and I fetch it to "out/big.bin" again
+    Then the file "out/big.bin" holds the served bytes
+    And the second run asked only for the bytes it did not have
+
+  Scenario: A wrong checksum does not block the next fetch
+    Given a range-capable server serving 1000 bytes
+    When I fetch it to "out/small.bin" with a wrong sha256
+    Then the ranged fetch fails with a checksum error
+    When I fetch it to "out/small.bin" with the right sha256
+    Then the file "out/small.bin" holds the served bytes
+
+  Scenario: A leftover partial as long as the file is downloaded afresh
+    Given a range-capable server serving 1000 bytes
+    And a leftover partial of 1000 junk bytes for "out/full.bin"
+    When I fetch it to "out/full.bin" with the right sha256
+    Then the file "out/full.bin" holds the served bytes
+
+  Scenario: A stale partial that fails the checksum is downloaded afresh
+    Given a range-capable server serving 1000 bytes
+    And a leftover partial of 400 junk bytes for "out/stale.bin"
+    When I fetch it to "out/stale.bin" with the right sha256
+    Then the file "out/stale.bin" holds the served bytes
+
+  Scenario: A segmented download over several connections
+    Given a range-capable server serving 4194304 bytes
+    When I fetch it to "out/seg.bin" over 4 connections
+    Then the file "out/seg.bin" holds the served bytes
+
+  Scenario: A large file comes from a mirror when the primary fails
+    Given a range-capable server serving 4194304 bytes
+    When I fetch it to "out/mirrored.bin" with a failing primary and that server as mirror
+    Then the file "out/mirrored.bin" holds the served bytes

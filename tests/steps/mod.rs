@@ -4,6 +4,7 @@ pub mod data;
 pub mod fake_slicer;
 pub mod fake_solidcraft;
 pub mod fetch;
+pub mod ranged;
 pub mod slicer;
 pub mod solidcraft;
 
@@ -21,6 +22,8 @@ pub struct LibraryWorld {
     pub tmp: Option<TempDir>,
     /// Optional in-process HTTP server for offline `fetch` scenarios.
     pub http_server: Option<fetch::TestHttpServer>,
+    /// Range-capable server of the resume scenarios.
+    pub ranged: Option<ranged::Ranged>,
     /// URLs prepared by `Given` steps.
     pub last_urls: Vec<String>,
     /// Outcome of the last `FetchFile` workflow run.

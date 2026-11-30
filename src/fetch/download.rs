@@ -55,7 +55,9 @@ pub struct FetchSpec {
     /// Whether to re-fetch even if `dest` already exists.
     #[serde(default)]
     pub overwrite: bool,
-    /// Maximum concurrent HTTP connections for segmented downloads.
+    /// Maximum concurrent HTTP connections. `None` or `1` (the default) downloads in one stream,
+    /// which a later call resumes after an interruption. More than `1` downloads a large file in
+    /// segments over several connections; an interrupted segmented download starts over.
     #[serde(default)]
     pub max_connections: Option<usize>,
 }
@@ -142,6 +144,32 @@ async fn copy_local(src: &Path, dest: &Path) -> Result<u64, FetchError> {
     Ok(bytes)
 }
 
+/// Why one transfer failed.
+enum Failure {
+    /// The bytes on disk cannot be carried on from: they fail the checksum, or the server has
+    /// nothing past their end.
+    BadPartial(FetchError),
+    /// Anything else; a partial download is kept for the next call.
+    Other(FetchError),
+}
+
+impl Failure {
+    fn from_event(error: String, retryable: bool) -> Self {
+        let bad_partial = error.contains("Checksum verification failed")
+            || error.contains("416 Range Not Satisfiable");
+        let err = if retryable {
+            FetchError::Retryable(error)
+        } else {
+            FetchError::Fatal(error)
+        };
+        if bad_partial {
+            Self::BadPartial(err)
+        } else {
+            Self::Other(err)
+        }
+    }
+}
+
 async fn download_http(
     spec: &FetchSpec,
     primary: &str,
@@ -162,9 +190,67 @@ async fn download_http(
                 spec.dest.display()
             ))
         })?;
-    let part_name = format!("{file_name}.part");
+    // A segmented download preallocates its partial and does not record which segments are done,
+    // so it gets a name of its own: a single-stream call must never append to it.
+    let segmented = spec.max_connections.is_some_and(|n| n > 1);
+    let part_name = if segmented {
+        format!("{file_name}.segmented.part")
+    } else {
+        format!("{file_name}.part")
+    };
+    // `part` is what the engine is asked to write; until it is whole the engine keeps the bytes
+    // in `partial`.
     let part = parent.join(&part_name);
+    let partial = part_path(&part);
+    if segmented {
+        remove_if_there(&partial).await?;
+    }
 
+    let resumed = tokio::fs::try_exists(&partial).await.unwrap_or(false);
+    let mut outcome = transfer(spec, primary, mirrors, parent, &part_name).await;
+    if matches!(outcome, Err(Failure::BadPartial(_))) {
+        remove_if_there(&partial).await?;
+        // bytes left by an earlier call were the likely cause: start over once
+        if resumed {
+            outcome = transfer(spec, primary, mirrors, parent, &part_name).await;
+            if matches!(outcome, Err(Failure::BadPartial(_))) {
+                remove_if_there(&partial).await?;
+            }
+        }
+    }
+    outcome.map_err(|f| match f {
+        Failure::BadPartial(err) | Failure::Other(err) => err,
+    })?;
+
+    tokio::fs::rename(&part, &spec.dest)
+        .await
+        .map_err(|e| FetchError::Retryable(format!("moving {} into place: {e}", part.display())))?;
+
+    let meta = tokio::fs::metadata(&spec.dest)
+        .await
+        .map_err(|e| FetchError::Retryable(format!("stat {}: {e}", spec.dest.display())))?;
+    Ok(meta.len())
+}
+
+async fn remove_if_there(path: &Path) -> Result<(), FetchError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(FetchError::Retryable(format!(
+            "removing {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// One run of the download engine, writing `parent/part_name`.
+async fn transfer(
+    spec: &FetchSpec,
+    primary: &str,
+    mirrors: &[String],
+    parent: &Path,
+    part_name: &str,
+) -> Result<(), Failure> {
     let mut cfg = EngineConfig {
         download_dir: parent.to_path_buf(),
         ..Default::default()
@@ -172,16 +258,22 @@ async fn download_http(
     if let Some(conns) = spec.max_connections {
         cfg.max_connections_per_download = conns.max(1);
     }
+    if spec.max_connections.is_none_or(|n| n <= 1) {
+        // no file is large enough to be segmented: only the single stream resumes across calls
+        cfg.min_segment_size = u64::MAX;
+    }
     if let Some(ua) = &spec.user_agent {
         cfg.user_agent.clone_from(ua);
     }
 
-    let engine = DownloadEngine::new(cfg)
-        .await
-        .map_err(|e| FetchError::Fatal(format!("initializing download engine: {e}")))?;
+    let engine = DownloadEngine::new(cfg).await.map_err(|e| {
+        Failure::Other(FetchError::Fatal(format!(
+            "initializing download engine: {e}"
+        )))
+    })?;
     let mut events = engine.subscribe();
 
-    let mut opts = DownloadOptions::new().save_dir(parent).filename(&part_name);
+    let mut opts = DownloadOptions::new().save_dir(parent).filename(part_name);
     opts.mirrors = mirrors.to_vec();
     opts.user_agent.clone_from(&spec.user_agent);
     opts.max_connections = spec.max_connections;
@@ -189,10 +281,11 @@ async fn download_http(
         opts.checksum = Some(ExpectedChecksum::sha256(hash));
     }
 
-    let id = engine
-        .add_http(primary, opts)
-        .await
-        .map_err(|e| FetchError::Retryable(format!("starting download {primary}: {e}")))?;
+    let id = engine.add_http(primary, opts).await.map_err(|e| {
+        Failure::Other(FetchError::Retryable(format!(
+            "starting download {primary}: {e}"
+        )))
+    })?;
 
     let timeout = Duration::from_secs_f64(spec.timeout_s.max(1.0));
     let wait_res = tokio::time::timeout(timeout, async {
@@ -204,17 +297,13 @@ async fn download_http(
                     error,
                     retryable,
                 }) if ev_id == id => {
-                    return if retryable {
-                        Err(FetchError::Retryable(error))
-                    } else {
-                        Err(FetchError::Fatal(error))
-                    };
+                    return Err(Failure::from_event(error, retryable));
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Err(FetchError::Retryable(
+                    return Err(Failure::Other(FetchError::Retryable(
                         "download event stream closed unexpectedly".into(),
-                    ));
+                    )));
                 }
             }
         }
@@ -223,28 +312,12 @@ async fn download_http(
 
     let _ = engine.shutdown().await;
 
-    match wait_res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(err);
-        }
-        Err(_) => {
-            return Err(FetchError::Retryable(format!(
-                "download timed out after {:.1}s: {primary}",
-                spec.timeout_s
-            )));
-        }
-    }
-
-    tokio::fs::rename(&part, &spec.dest)
-        .await
-        .map_err(|e| FetchError::Retryable(format!("moving {} into place: {e}", part.display())))?;
-
-    let meta = tokio::fs::metadata(&spec.dest)
-        .await
-        .map_err(|e| FetchError::Retryable(format!("stat {}: {e}", spec.dest.display())))?;
-    Ok(meta.len())
+    wait_res.unwrap_or_else(|_| {
+        Err(Failure::Other(FetchError::Retryable(format!(
+            "download timed out after {:.1}s: {primary}",
+            spec.timeout_s
+        ))))
+    })
 }
 
 /// Fetches a file according to `spec`, skipping if `spec.dest` already exists and
