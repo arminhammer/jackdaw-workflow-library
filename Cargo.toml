@@ -52,7 +52,7 @@ tracing = { version = "0.1", optional = true }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
-cucumber = "0.21"
+cucumber = "0.23"
 futures = "0.3"
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"] }
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
