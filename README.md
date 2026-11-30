@@ -12,7 +12,8 @@ All workflow categories are opt-in (`default = []`) so your binary only compiles
 | `duckdb` | `data` | `duckdb`, `jackdaw-wf`, `tokio`, `regex` | In-process DuckDB SQL step workflows (`RunSqlStep`, `RunSqlPipeline`, `QueryJson`), `@NAME@` template rendering, Arrow batch streaming, and `sql_steps!`. Links prebuilt `libduckdb` by default. |
 | `duckdb-bundled` | — | `duckdb/bundled` | Compiles DuckDB from source into the binary (self-contained; ~3–15 minutes cold). |
 | `slicer` | `slicer` | `rmcp`, `zip`, `jackdaw-wf`, `tokio` | 3D print slicing through an OrcaSlicer MCP server (`SliceModel`), G-code guards, and the bundled `orca-mcp` server. |
-| `full` | `fetch`, `data`, `slicer` | — | Enables all workflow categories without `duckdb-bundled`. |
+| `solidcraft` | `solidcraft` | `rmcp`, `jackdaw-wf`, `tokio` | CAD through the SolidCraft MCP server: build a part from a command script, export STEP/STL/3MF, measure and render. |
+| `full` | `fetch`, `data`, `slicer`, `solidcraft` | — | Enables all workflow categories without `duckdb-bundled`. |
 
 ## Quick Start
 
@@ -21,7 +22,7 @@ Add `jackdaw-workflow-library` to your `Cargo.toml`:
 ```toml
 [dependencies]
 jackdaw-wf = "0.3.0"
-jackdaw-workflow-library = { version = "0.1.0", features = ["fetch", "duckdb", "slicer"] }
+jackdaw-workflow-library = { version = "0.1.0", features = ["fetch", "duckdb", "slicer", "solidcraft"] }
 ```
 
 Register the library's tasks and workflows on your Jackdaw `EngineBuilder`, then compose them inside your own `#[workflow]`:
@@ -130,6 +131,72 @@ The AMS slot is metadata for the sender: the G-code is slot independent.
 
 The server must offer a tool (name set by `ServerCommand::tool`) accepting the arguments of `slicer::server::SliceArgs`, write the `.gcode.3mf` to `output_path`, and report failures with `isError: true`. The file is verified whatever the server claims. No existing OrcaSlicer MCP server met this when `orca-mcp` was written.
 
+## CAD with SolidCraft
+
+[SolidCraft](https://github.com/tangency-labs/solidcraft) is a CAD application whose `solidcraft-cli mcp` serves MCP over stdio. A part is a JSON list of commands, so nothing is compiled and the script is data, not code. Tested against SolidCraft 0.48.1; its 0.x command set may change.
+
+```bash
+scripts/install-solidcraft.sh   # pinned 0.48.1, linux x86_64, sha256 checked, into tools/ (git-ignored)
+```
+
+| Workflow | Name | Does |
+|---|---|---|
+| `ListCadTools` | `jwl/solidcraft-list-tools` | The server's tools and their argument schemas. |
+| `BuildPart` | `jwl/solidcraft-build-part` | Runs a command script on an empty design, then measures it, saves `<name>.sc`, exports STEP/STL/3MF and renders `<name>.png`. |
+| `ExportModel` | `jwl/solidcraft-export` | Exports a `.sc`, `.step`, `.stp`, `.stl` or `.3mf` file of the run folder. |
+| `MeasureModel` | `jwl/solidcraft-measure` | Volume, area, bounding box, centre of mass and face and edge counts. |
+| `RenderPreview` | `jwl/solidcraft-render` | A PNG from a standard or saved view. |
+
+```rust,no_run
+use jackdaw::prelude::*;
+use jackdaw_workflow_library::solidcraft::{
+    BuildPart, BuildPartSpec, ScriptSource, SolidcraftError, SolidcraftServer,
+};
+
+# async fn example(ctx: &mut WorkflowContext<BuildPart>) -> WorkflowResult<()> {
+let spec = BuildPartSpec::new(
+    SolidcraftServer::new("tools/solidcraft/solidcraft-0.48.1-linux-x86_64/bin/solidcraft-cli"),
+    "runs/bracket",
+    ScriptSource::File("bracket.json".into()), // {"commands": [{"command": ..., "params": ...}]}
+    "bracket",
+);
+match ctx.run(BuildPart::run, &spec).await {
+    Ok(part) => println!("{:?} mm", part.measurement.bbox.size()),
+    Err(WorkflowError::Fault(fault)) => match SolidcraftError::from_fault(&fault) {
+        Some(SolidcraftError::Step { step, command, message, .. }) => {
+            println!("fix step {step} ({command}): {message}");
+        }
+        _ => return Err(fault.into()),
+    },
+    Err(other) => return Err(other),
+}
+# Ok(())
+# }
+```
+
+### Typed failures
+
+Every failure is a `SolidcraftError`. In a workflow it arrives as a `Fault` titled `solidcraft.<code>` whose `detail` is the error as JSON; `SolidcraftError::from_fault` decodes it.
+
+| Code | Meaning | Retryable |
+|---|---|---|
+| `step` | A script command failed (`step`, `command`, `message`, `completed`, `rolled_back`). | no |
+| `tool` | Another tool answered `isError: true`, or a model opened with failed features. | no |
+| `protocol` | The server refused the request (JSON-RPC error). | no |
+| `invalid_input` | Bad name, script or model path; the server was not started. | no |
+| `empty_design` | No bodies to measure or export. | no |
+| `output` | The server claimed success but its answer or file is unusable. | no |
+| `start` | The configured binary cannot be started. | no |
+| `timeout`, `connection`, `io` | Too slow (the server is stopped), lost, or a local file error. | yes |
+
+### File access
+
+The server runs in the run folder, started with `mcp --headless --require-allow-path --allow-path <run folder> --param-check strict`, and no request can widen that. SolidCraft also always allows its own crash-recovery folder (`~/.local/share/solidcraft/recovery`) and a per-process temporary folder. Models for export, measure and render must lie inside the run folder. Script files are read by the library and may be anywhere, so do not let untrusted callers choose them, the binary or the run folder.
+
+Outputs are written to a staging folder and moved into place only when every one of them passed; a failure leaves earlier files as they were. Files that the script itself writes (`file.export`) are not staged.
+
+Each workflow starts its own server (the design lives in the server process); `SolidcraftServer::timeout_s` (default 120) limits the whole run.
+
 ## DuckDB Builds
 
 By default (`duckdb` feature), `duckdb-rs` links a prebuilt `libduckdb` v2.0.0 (`DUCKDB_LIB_DIR` / `DUCKDB_INCLUDE_DIR`) for fast incremental builds and CI. Enable `duckdb-bundled` in release builds when you want DuckDB compiled statically into the binary.
@@ -142,12 +209,17 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --features full -- -D warnings
 
 # Run BDD scenarios, unit tests, and doc tests
-cargo test --features full --lib --doc
+cargo test --features full --lib
+cargo test --features full --doc
 cargo test --features full --test bdd
 
 # Opt-in: check a real A1 mini file, or slice with a real OrcaSlicer
 JWL_SLICED_FILE=part.gcode.3mf cargo test --features full --test bdd
 JWL_ORCA=1 ORCA_SLICER=orca-slicer ORCA_PROFILES=/path/to/profiles/BBL JWL_ORCA_MODEL=/path/to/part.stl \
+  cargo test --features full --test bdd
+
+# Opt-in: run the real solidcraft-cli (install it with scripts/install-solidcraft.sh)
+JWL_SOLIDCRAFT=1 SOLIDCRAFT_CLI=$PWD/tools/solidcraft/solidcraft-0.48.1-linux-x86_64/bin/solidcraft-cli \
   cargo test --features full --test bdd
 
 # Verify docs.rs build

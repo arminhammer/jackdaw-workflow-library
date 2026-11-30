@@ -2,8 +2,10 @@
 
 pub mod data;
 pub mod fake_slicer;
+pub mod fake_solidcraft;
 pub mod fetch;
 pub mod slicer;
+pub mod solidcraft;
 
 use std::path::PathBuf;
 
@@ -37,6 +39,8 @@ pub struct LibraryWorld {
     pub last_json_rows: Option<Result<Vec<serde_json::Map<String, serde_json::Value>>, String>>,
     /// State of `slicer` scenarios.
     pub slicer: slicer::SlicerState,
+    /// State of `solidcraft` scenarios.
+    pub solidcraft: solidcraft::SolidcraftState,
 }
 
 impl std::fmt::Debug for LibraryWorld {
@@ -50,6 +54,7 @@ impl std::fmt::Debug for LibraryWorld {
             .field("last_sql_pipeline", &self.last_sql_pipeline)
             .field("last_json_rows", &self.last_json_rows)
             .field("slicer", &self.slicer)
+            .field("solidcraft", &self.solidcraft)
             .finish_non_exhaustive()
     }
 }

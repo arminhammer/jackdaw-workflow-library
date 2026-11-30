@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
-description = "Reusable, composable workflows for the Jackdaw durable workflow engine (data/DuckDB, multi-source fetch, 3D print slicing)"
+description = "Reusable, composable workflows for the Jackdaw durable workflow engine (data/DuckDB, multi-source fetch, 3D print slicing, SolidCraft CAD)"
 documentation = "https://docs.rs/jackdaw-workflow-library"
 readme = "README.md"
 repository = "https://github.com/arminhammer/jackdaw-workflow-library"
-keywords = ["jackdaw", "workflow", "duckdb", "download", "slicer"]
+keywords = ["jackdaw", "workflow", "duckdb", "download", "slicer", "cad"]
 categories = ["asynchronous", "database", "network-programming"]
-include = ["/src/**/*", "/tests/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/tests/**/*", "/scripts/**/*", "/README.md", "/LICENSE"]
 
 [lib]
 name = "jackdaw_workflow_library"
@@ -29,8 +29,10 @@ duckdb = ["dep:anyhow", "dep:duckdb", "dep:jackdaw-wf", "dep:libc", "dep:metrics
 duckdb-bundled = ["duckdb?/bundled", "duckdb?/parquet", "duckdb?/json"]
 # Slicing workflows driving an OrcaSlicer MCP server, G-code guards, and the bundled `orca-mcp` server.
 slicer = ["dep:jackdaw-wf", "dep:regex", "dep:rmcp", "dep:serde", "dep:serde_json", "dep:tempfile", "dep:thiserror", "dep:tokio", "dep:zip"]
+# CAD workflows driving the SolidCraft MCP server (`solidcraft-cli mcp`).
+solidcraft = ["dep:jackdaw-wf", "dep:rmcp", "dep:serde", "dep:serde_json", "dep:tempfile", "dep:thiserror", "dep:tokio"]
 # Enable all workflow categories without compiling DuckDB from source.
-full = ["fetch", "duckdb", "slicer"]
+full = ["fetch", "duckdb", "slicer", "solidcraft"]
 
 [dependencies]
 anyhow = { version = "1.0", optional = true }
