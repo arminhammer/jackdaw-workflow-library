@@ -512,7 +512,6 @@ fn clean_error(world: &mut LibraryWorld) {
     let text = format!("{err} {err:?}");
     assert!(!text.contains(KEY), "{text}");
     // the fetch must have got as far as following the redirect
-    assert!(!requests(world, "api").is_empty());
     assert!(requests(world, "api")[0].contains(KEY), "never sent");
 }
 

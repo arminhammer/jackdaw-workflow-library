@@ -22,7 +22,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 # Resumable, multi-source HTTP(S) and local file download workflows backed by gosh-dl.
-fetch = ["dep:gosh-dl", "dep:jackdaw-wf", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio"]
+fetch = ["dep:gosh-dl", "dep:jackdaw-wf", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:url"]
 # In-process DuckDB SQL step workflows, @NAME@ templates, and Arrow batch streaming (links prebuilt libduckdb unless duckdb-bundled is enabled).
 duckdb = ["dep:anyhow", "dep:duckdb", "dep:jackdaw-wf", "dep:libc", "dep:metrics", "dep:regex", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:tracing"]
 # Compile DuckDB from source into the binary (self-contained; ~3-15 minutes cold).
@@ -42,13 +42,16 @@ jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"],
 libc = { version = "0.2", optional = true }
 metrics = { version = "0.24", optional = true }
 regex = { version = "1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 rmcp = { version = "=3.11.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-io"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"], optional = true }
 tracing = { version = "0.1", optional = true }
+url = { version = "2", optional = true }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
