@@ -60,6 +60,21 @@ pub struct FetchSpec {
     /// segments over several connections; an interrupted segmented download starts over.
     #[serde(default)]
     pub max_connections: Option<usize>,
+    /// Request headers whose values are read from environment variables, such as an API key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<EnvHeader>,
+}
+
+/// A request header whose value is read from an environment variable when the request is made.
+///
+/// Only the variable's name is part of a [`FetchSpec`], so the value never reaches workflow
+/// inputs or journals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvHeader {
+    /// Header name, such as `api_key`.
+    pub name: String,
+    /// Name of the environment variable that holds the header's value.
+    pub env: String,
 }
 
 const fn default_timeout_s() -> f64 {
@@ -78,6 +93,7 @@ impl FetchSpec {
             user_agent: None,
             overwrite: false,
             max_connections: None,
+            headers: Vec::new(),
         }
     }
 
@@ -85,6 +101,16 @@ impl FetchSpec {
     #[must_use]
     pub fn with_mirrors(mut self, mirrors: impl IntoIterator<Item = String>) -> Self {
         self.sources.extend(mirrors);
+        self
+    }
+
+    /// Adds a request header named `name`, with the value of the environment variable `env`.
+    #[must_use]
+    pub fn with_env_header(mut self, name: impl Into<String>, env: impl Into<String>) -> Self {
+        self.headers.push(EnvHeader {
+            name: name.into(),
+            env: env.into(),
+        });
         self
     }
 

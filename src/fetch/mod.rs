@@ -8,5 +8,6 @@
 pub mod download;
 
 pub use download::{
-    FetchBatch, FetchError, FetchFile, FetchFileTask, FetchSpec, Fetched, fetch_file, register,
+    EnvHeader, FetchBatch, FetchError, FetchFile, FetchFileTask, FetchSpec, Fetched, fetch_file,
+    register,
 };
