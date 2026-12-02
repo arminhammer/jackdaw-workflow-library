@@ -37,7 +37,7 @@ full = ["fetch", "duckdb", "slicer", "solidcraft"]
 [dependencies]
 anyhow = { version = "1.0", optional = true }
 duckdb = { version = "=1.20000.2", features = ["vtab-arrow"], optional = true }
-gosh-dl = { version = "0.6.3", default-features = false, features = ["http"], optional = true }
+gosh-dl = { version = "0.7.0", default-features = false, features = ["http"], optional = true }
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"], optional = true }
 libc = { version = "0.2", optional = true }
 metrics = { version = "0.24", optional = true }
