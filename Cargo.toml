@@ -46,7 +46,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"], o
 rmcp = { version = "=3.11.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-io"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.11", optional = true }
 tempfile = { version = "3", optional = true }
 thiserror = { version = "2", optional = true }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"], optional = true }
@@ -60,7 +60,7 @@ futures = "0.3"
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"] }
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 tracing-subscriber = "0.3"
