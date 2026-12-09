@@ -43,7 +43,7 @@ libc = { version = "0.2", optional = true }
 metrics = { version = "0.24", optional = true }
 regex = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
-rmcp = { version = "=3.11.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-io"], optional = true }
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "server", "transport-child-process", "transport-io"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
@@ -58,7 +58,7 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate"], op
 cucumber = "0.23"
 futures = "0.3"
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"] }
-rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
