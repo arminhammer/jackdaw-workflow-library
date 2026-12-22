@@ -224,6 +224,11 @@ async fn written(tool: &str, path: &Path) -> Result<Vec<u8>, SolidcraftError> {
     Ok(data)
 }
 
+/// The length of `data` in bytes.
+fn len_u64(data: &[u8]) -> u64 {
+    u64::try_from(data.len()).unwrap_or(u64::MAX)
+}
+
 /// Whether the content looks like the format: a cheap guard against a truncated or foreign file.
 fn looks_like(format: ExportFormat, data: &[u8]) -> bool {
     match format {
@@ -234,7 +239,13 @@ fn looks_like(format: ExportFormat, data: &[u8]) -> bool {
             .get(80..84)
             .and_then(|count| <[u8; 4]>::try_from(count).ok())
             .map(|count| u64::from(u32::from_le_bytes(count)))
-            .is_some_and(|count| count > 0 && data.len() as u64 == 84 + count * 50),
+            .is_some_and(|count| {
+                count > 0
+                    && count
+                        .checked_mul(50)
+                        .and_then(|triangles| triangles.checked_add(84))
+                        .is_some_and(|size| size == len_u64(data))
+            }),
     }
 }
 
@@ -268,7 +279,7 @@ async fn export_one(
     Ok(ExportedFile {
         format,
         path: run_dir.join(file),
-        bytes: data.len() as u64,
+        bytes: len_u64(&data),
     })
 }
 
@@ -295,8 +306,9 @@ async fn render_design(
     let data = written("screenshot", &staged).await?;
     // A PNG starts with its signature and the IHDR chunk, which holds the size.
     let side = |at: usize| {
-        data.get(at..at + 4)
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        data.get(at..)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .copied()
             .map(u32::from_be_bytes)
     };
     match (data.starts_with(b"\x89PNG\r\n\x1a\n"), side(16), side(20)) {

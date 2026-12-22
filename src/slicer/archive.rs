@@ -15,6 +15,7 @@ const MAX_ENTRY_BYTES: u64 = 1 << 30;
 
 /// Print time and material use of a sliced file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Estimate {
     /// Estimated total print time in seconds, including the start sequence.
     pub print_time_s: u64,
@@ -28,6 +29,7 @@ pub struct Estimate {
 
 /// What a sliced file holds.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct SlicedArchive {
     /// The single plate's G-code.
     pub gcode: String,
@@ -39,6 +41,7 @@ pub struct SlicedArchive {
 
 /// Values written into `slice_info.config` so a sender can match printer and AMS tray.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SliceInfoPatch {
     /// AMS slot (1-based project filament id).
     pub ams_slot: u8,

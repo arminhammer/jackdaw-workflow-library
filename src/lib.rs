@@ -1,13 +1,4 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![cfg_attr(
-    not(all(
-        feature = "fetch",
-        feature = "duckdb",
-        feature = "slicer",
-        feature = "solidcraft"
-    )),
-    allow(rustdoc::broken_intra_doc_links)
-)]
 //! Reusable, composable workflows for the [Jackdaw](https://docs.rs/jackdaw-wf) durable workflow engine.
 //!
 //! Each workflow category is gated behind a Cargo feature flag (`default = []`) so consumers only compile
@@ -15,16 +6,16 @@
 //!
 //! | Feature | Module | What it provides |
 //! |---|---|---|
-//! | `fetch` | [`fetch`] | Multi-source, resumable HTTP(S) and local file download workflows backed by `gosh-dl`. |
-//! | `duckdb` | [`data`] | In-process `DuckDB` SQL step workflows, `@NAME@` templates, and Arrow batch streaming. |
+//! | `fetch` | `fetch` | Multi-source, resumable HTTP(S) and local file download workflows backed by `gosh-dl`. |
+//! | `duckdb` | `data` | In-process `DuckDB` SQL step workflows, `@NAME@` templates, and Arrow batch streaming. |
 //! | `duckdb-bundled` | — | Compiles `DuckDB` from source instead of linking a prebuilt `libduckdb`. |
-//! | `slicer` | [`slicer`] | 3D print slicing through an `OrcaSlicer` MCP server, with G-code guards and the bundled `orca-mcp` server. |
-//! | `solidcraft` | [`solidcraft`] | CAD through the `SolidCraft` MCP server: build, export, measure and render parts. |
+//! | `slicer` | `slicer` | 3D print slicing through an `OrcaSlicer` MCP server, with G-code guards and the bundled `orca-mcp` server. |
+//! | `solidcraft` | `solidcraft` | CAD through the `SolidCraft` MCP server: build, export, measure and render parts. |
 //! | `full` | — | Enables `fetch`, `duckdb`, `slicer` and `solidcraft`. |
 //!
 //! # Composing Workflows
 //!
-//! Register all enabled workflows and tasks with [`register`], then compose them via
+//! Register all enabled workflows and tasks with `register`, then compose them via
 //! `ctx.run(...)`:
 //!
 //! ```no_run
@@ -41,6 +32,8 @@
 #[cfg(feature = "duckdb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "duckdb")))]
 pub mod data;
+#[cfg(any(feature = "fetch", feature = "duckdb"))]
+mod error;
 #[cfg(feature = "fetch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fetch")))]
 pub mod fetch;

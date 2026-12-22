@@ -1,1 +1,6 @@
 doc-valid-idents = ["DuckDB", "GitHub", "OpenTelemetry", "PostgreSQL", "SQLite", "WebAssembly"]
+# Test code may panic. Everything else in Cargo.lints.toml still applies to it.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

@@ -1,76 +1,142 @@
-//! Shared Cucumber `World` and step definitions for `jackdaw-workflow-library`.
+//! Shared Cucumber `World`, failure records and file steps.
 
-pub mod data;
-pub mod fake_slicer;
-pub mod fake_solidcraft;
-pub mod fetch;
-pub mod headers;
-pub mod ranged;
-pub mod slicer;
-pub mod solidcraft;
+pub(crate) mod data;
+pub(crate) mod fake_slicer;
+pub(crate) mod fake_solidcraft;
+pub(crate) mod fetch;
+pub(crate) mod headers;
+pub(crate) mod ranged;
+pub(crate) mod session;
+pub(crate) mod slicer;
+pub(crate) mod solidcraft;
+pub(crate) mod telemetry;
 
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::error::Error;
 use std::path::PathBuf;
 
-use cucumber::World;
-use jackdaw_workflow_library::data::SqlOutcome;
-use jackdaw_workflow_library::fetch::Fetched;
+use cucumber::{World, given, then};
 use tempfile::TempDir;
 
-/// Isolated per-scenario test state.
-#[derive(Default, World)]
-pub struct LibraryWorld {
-    /// Per-scenario temporary directory, cleaned up on drop.
-    pub tmp: Option<TempDir>,
-    /// Optional in-process HTTP server for offline `fetch` scenarios.
-    pub http_server: Option<fetch::TestHttpServer>,
-    /// Range-capable server of the resume scenarios.
-    pub ranged: Option<ranged::Ranged>,
-    /// State of the request header scenarios.
-    pub headers: headers::HeadersState,
-    /// URLs prepared by `Given` steps.
-    pub last_urls: Vec<String>,
-    /// Outcome of the last `FetchFile` workflow run.
-    pub last_fetch: Option<Result<Fetched, String>>,
-    /// Outcome of the last `FetchBatch` workflow run.
-    pub last_batch: Option<Result<Vec<Fetched>, String>>,
-    /// SQL template string for rendering scenarios.
-    pub sql_template: Option<String>,
-    /// Last rendered SQL string.
-    pub rendered_sql: Option<String>,
-    /// Outcome of the last `RunSqlStep` workflow run.
-    pub last_sql_step: Option<Result<SqlOutcome, String>>,
-    /// Outcome of the last `RunSqlPipeline` workflow run.
-    pub last_sql_pipeline: Option<Result<Vec<SqlOutcome>, String>>,
-    /// Outcome of the last `QueryJson` workflow run.
-    pub last_json_rows: Option<Result<Vec<serde_json::Map<String, serde_json::Value>>, String>>,
-    /// State of `slicer` scenarios.
-    pub slicer: slicer::SlicerState,
-    /// State of `solidcraft` scenarios.
-    pub solidcraft: solidcraft::SolidcraftState,
+/// What a scenario keeps about a failed operation.
+#[derive(Debug, Clone)]
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    pub(crate) flags: Vec<&'static str>,
+    pub(crate) has_cause: bool,
+    pub(crate) has_backtrace: bool,
 }
 
-impl std::fmt::Debug for LibraryWorld {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LibraryWorld")
-            .field("tmp", &self.tmp)
-            .field("last_urls", &self.last_urls)
-            .field("last_fetch", &self.last_fetch)
-            .field("last_batch", &self.last_batch)
-            .field("last_sql_step", &self.last_sql_step)
-            .field("last_sql_pipeline", &self.last_sql_pipeline)
-            .field("last_json_rows", &self.last_json_rows)
-            .field("slicer", &self.slicer)
-            .field("solidcraft", &self.solidcraft)
-            .finish_non_exhaustive()
+impl Failure {
+    pub(crate) fn of(
+        error: &(impl Error + 'static),
+        backtrace: &Backtrace,
+        flags: &[(bool, &'static str)],
+    ) -> Self {
+        Self {
+            message: error.to_string(),
+            flags: flags.iter().filter(|f| f.0).map(|f| f.1).collect(),
+            has_cause: error.source().is_some(),
+            has_backtrace: backtrace.status() != BacktraceStatus::Unsupported,
+        }
+    }
+
+    /// What a scenario keeps about a failed fetch.
+    pub(crate) fn of_fetch(error: &jackdaw_workflow_library::fetch::FetchError) -> Self {
+        Self::of(
+            error,
+            error.backtrace(),
+            &[
+                (error.is_retryable(), "retryable"),
+                (error.is_invalid_input(), "invalid"),
+            ],
+        )
+    }
+
+    pub(crate) fn assert_mentions(&self, text: &str) {
+        assert!(
+            self.message.contains(text),
+            "{:?} does not mention {text:?}",
+            self.message
+        );
     }
 }
 
+/// Isolated per-scenario test state.
+#[derive(Debug, Default, World)]
+pub(crate) struct LibraryWorld {
+    tmp: Option<TempDir>,
+    pub(crate) failure: Option<Failure>,
+    pub(crate) fetch: fetch::State,
+    pub(crate) ranged: Option<ranged::Ranged>,
+    pub(crate) headers: headers::HeadersState,
+    pub(crate) slicer: slicer::SlicerState,
+    pub(crate) solidcraft: solidcraft::SolidcraftState,
+    pub(crate) data: data::State,
+    pub(crate) session: session::State,
+    pub(crate) telemetry: telemetry::State,
+}
+
 impl LibraryWorld {
-    /// Returns the scenario's temporary directory, creating it on first use.
-    pub fn work_dir(&mut self) -> PathBuf {
+    /// The scenario's temporary directory, created on first use.
+    pub(crate) fn work_dir(&mut self) -> PathBuf {
         self.tmp
             .get_or_insert_with(|| tempfile::tempdir().expect("create tempdir"))
             .path()
             .to_path_buf()
     }
+
+    pub(crate) fn path(&mut self, rel: &str) -> PathBuf {
+        self.work_dir().join(rel)
+    }
+
+    pub(crate) const fn failed(&self) -> &Failure {
+        self.failure.as_ref().expect("the operation failed")
+    }
+}
+
+#[given(regex = r#"^the file "([^"]+)" holding "([^"]*)"$"#)]
+fn given_file(world: &mut LibraryWorld, rel: String, content: String) {
+    let path = world.path(&rel);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, content).expect("write");
+}
+
+#[then(regex = r#"^the file "([^"]+)" exists$"#)]
+fn then_exists(world: &mut LibraryWorld, rel: String) {
+    assert!(world.path(&rel).exists(), "{rel} is missing");
+}
+
+#[then(regex = r#"^there is no file "([^"]+)"$"#)]
+fn then_absent(world: &mut LibraryWorld, rel: String) {
+    assert!(!world.path(&rel).exists(), "{rel} exists");
+}
+
+#[then(regex = r#"^the file "([^"]+)" contains "([^"]*)"$"#)]
+fn then_contains(world: &mut LibraryWorld, rel: String, expected: String) {
+    assert_eq!(
+        std::fs::read_to_string(world.path(&rel)).expect("read"),
+        expected
+    );
+}
+
+#[then(regex = r#"^the file "([^"]+)" mentions "([^"]*)"$"#)]
+fn then_mentions(world: &mut LibraryWorld, rel: String, expected: String) {
+    let got = std::fs::read_to_string(world.path(&rel)).expect("read");
+    assert!(
+        got.contains(&expected),
+        "{got:?} does not mention {expected:?}"
+    );
+}
+
+#[then(regex = r#"^the failure mentions "([^"]*)"$"#)]
+fn then_failure_mentions(world: &mut LibraryWorld, text: String) {
+    world.failed().assert_mentions(&text);
+}
+
+#[then(regex = r"^the failure carries a backtrace and (a|no) cause$")]
+fn then_failure_context(world: &mut LibraryWorld, cause: String) {
+    let failure = world.failed();
+    assert!(failure.has_backtrace, "no backtrace");
+    assert_eq!(failure.has_cause, cause == "a");
 }

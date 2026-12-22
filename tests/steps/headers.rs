@@ -1,42 +1,35 @@
 //! A request-recording HTTP server and the steps for the request header scenarios.
-#![allow(
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cucumber::{given, then, when};
 use jackdaw::testing::TestEngine;
-use jackdaw_workflow_library::fetch::{
-    FetchError, FetchFile, FetchFileTask, FetchSpec, fetch_file,
-};
+use jackdaw_workflow_library::fetch::{FetchFile, FetchFileTask, FetchSpec, fetch_file};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::steps::LibraryWorld;
+use crate::steps::{Failure, LibraryWorld, telemetry};
 
 /// Environment variable the scenarios read their API key from; set by the test binary.
-pub const KEY_VAR: &str = "JWL_TEST_API_KEY";
+pub(crate) const KEY_VAR: &str = "JWL_TEST_API_KEY";
 /// Not a real key.
-pub const KEY: &str = "not-a-real-key-5f3a9c";
+pub(crate) const KEY: &str = "not-a-real-key-5f3a9c";
 
 /// State of the header scenarios.
-#[derive(Default)]
-pub struct HeadersState {
+#[derive(Debug, Default)]
+pub(crate) struct HeadersState {
     servers: HashMap<String, Recorder>,
     spec: Option<FetchSpec>,
-    last: Option<Result<(), FetchError>>,
+    last: Option<Result<(), Failure>>,
     history: String,
 }
 
 /// One recording server.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Recorder {
     url: String,
     body: Arc<Vec<u8>>,
@@ -49,7 +42,7 @@ struct Recorder {
     mode: Mode,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Serve,
     Unavailable,
@@ -58,8 +51,8 @@ enum Mode {
 
 async fn reply(socket: &mut TcpStream, head: &str) {
     let text = format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    let _ = socket.write_all(text.as_bytes()).await;
-    let _ = socket.shutdown().await;
+    drop(socket.write_all(text.as_bytes()).await);
+    drop(socket.shutdown().await);
 }
 
 async fn answer(mut socket: TcpStream, server: Recorder) {
@@ -119,19 +112,19 @@ async fn answer(mut socket: TcpStream, server: Recorder) {
         "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         part.len()
     );
-    let _ = socket.write_all(head.as_bytes()).await;
+    drop(socket.write_all(head.as_bytes()).await);
     if request.starts_with("head") {
         return;
     }
     let stall = server.stall_after.load(Ordering::SeqCst);
     if stall > 0 && stall < part.len() {
-        let _ = socket.write_all(&part[..stall]).await;
-        let _ = socket.flush().await;
+        drop(socket.write_all(&part[..stall]).await);
+        drop(socket.flush().await);
         tokio::time::sleep(Duration::from_secs(30)).await;
     } else {
-        let _ = socket.write_all(part).await;
+        drop(socket.write_all(part).await);
     }
-    let _ = socket.shutdown().await;
+    drop(socket.shutdown().await);
 }
 
 fn range_start(request: &str) -> Option<usize> {
@@ -142,7 +135,6 @@ fn range_start(request: &str) -> Option<usize> {
 }
 
 async fn start(world: &mut LibraryWorld, name: String, size: usize, stall: usize, mode: Mode) {
-    capture_logs();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let server = Recorder {
         url: format!("http://{}", listener.local_addr().expect("addr")),
@@ -159,34 +151,6 @@ async fn start(world: &mut LibraryWorld, name: String, size: usize, stall: usize
         }
     });
     world.headers.servers.insert(name, server);
-}
-
-/// Everything logged by any scenario so far, at every level.
-fn logs() -> &'static Arc<Mutex<Vec<u8>>> {
-    static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-    LOGS.get_or_init(Arc::default)
-}
-
-struct LogWriter;
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        logs().lock().expect("logs").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn capture_logs() {
-    // only the first call installs it
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
-        .with_ansi(false)
-        .with_writer(|| LogWriter)
-        .try_init();
 }
 
 fn server<'a>(world: &'a LibraryWorld, name: &str) -> &'a Recorder {
@@ -210,7 +174,12 @@ fn keyed(world: &mut LibraryWorld, name: &str, path: &str, rel: &str) -> FetchSp
 }
 
 async fn run(world: &mut LibraryWorld, spec: FetchSpec) {
-    world.headers.last = Some(fetch_file(&spec).await.map(|_| ()));
+    world.headers.last = Some(
+        fetch_file(&spec)
+            .await
+            .map(drop)
+            .map_err(|e| Failure::of_fetch(&e)),
+    );
     world.headers.spec = Some(spec);
 }
 
@@ -229,11 +198,12 @@ async fn run_workflow(world: &mut LibraryWorld, spec: FetchSpec) {
     let history = engine.history(&id).await.expect("history");
     assert!(!history.is_empty());
     world.headers.history = format!("{history:?}");
-    world.headers.last = Some(
-        outcome
-            .map(|_| ())
-            .map_err(|e| FetchError::Fatal(e.to_string())),
-    );
+    world.headers.last = Some(outcome.map(drop).map_err(|e| Failure {
+        message: e.to_string(),
+        flags: Vec::new(),
+        has_cause: false,
+        has_backtrace: false,
+    }));
     world.headers.spec = Some(spec);
 }
 
@@ -407,7 +377,11 @@ async fn many(world: &mut LibraryWorld, name: String, n: usize, rel: String) {
 
 #[then(regex = r#"^the keyed fetch succeeds and "([^"]+)" holds the served bytes$"#)]
 async fn succeeds(world: &mut LibraryWorld, rel: String) {
-    assert_eq!(world.headers.last, Some(Ok(())));
+    assert!(
+        matches!(world.headers.last, Some(Ok(()))),
+        "{:?}",
+        world.headers.last
+    );
     let got = tokio::fs::read(world.work_dir().join(rel))
         .await
         .expect("read");
@@ -481,7 +455,7 @@ fn history(world: &mut LibraryWorld) {
 
 #[then(regex = r"^no log line holds the key$")]
 fn unlogged(_world: &mut LibraryWorld) {
-    let logged = String::from_utf8_lossy(&logs().lock().expect("logs")).into_owned();
+    let logged = telemetry::logged();
     assert!(!logged.is_empty(), "nothing was captured");
     let leaks: Vec<&str> = logged.lines().filter(|l| l.contains(KEY)).collect();
     assert!(leaks.is_empty(), "{leaks:?}");
@@ -490,9 +464,10 @@ fn unlogged(_world: &mut LibraryWorld) {
 #[then(regex = r#"^the keyed fetch fails for good, naming "([^"]+)"$"#)]
 fn fatal(world: &mut LibraryWorld, text: String) {
     let last = world.headers.last.clone().expect("a fetch");
-    let Err(FetchError::Fatal(message)) = last else {
-        unreachable!("expected a fatal error, got {last:?}");
+    let Err(Failure { message, flags, .. }) = last else {
+        unreachable!("expected an error, got {last:?}");
     };
+    assert!(!flags.contains(&"retryable"), "{message}");
     assert!(
         message.contains(&text) && !message.contains(KEY),
         "{message}"
@@ -502,14 +477,17 @@ fn fatal(world: &mut LibraryWorld, text: String) {
 #[then(regex = r"^the keyed fetch fails with a retryable error$")]
 fn retryable(world: &mut LibraryWorld) {
     let last = world.headers.last.clone().expect("a fetch");
-    assert!(matches!(last, Err(FetchError::Retryable(_))), "{last:?}");
+    assert!(
+        matches!(&last, Err(failure) if failure.flags.contains(&"retryable")),
+        "{last:?}"
+    );
 }
 
 #[then(regex = r"^the keyed fetch fails with an error that does not hold the key$")]
 fn clean_error(world: &mut LibraryWorld) {
     let last = world.headers.last.clone().expect("a fetch");
     let err = last.expect_err("a failure");
-    let text = format!("{err} {err:?}");
+    let text = format!("{err:?}");
     assert!(!text.contains(KEY), "{text}");
     // the fetch must have got as far as following the redirect
     assert!(requests(world, "api")[0].contains(KEY), "never sent");

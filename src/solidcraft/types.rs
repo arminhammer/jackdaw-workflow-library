@@ -8,8 +8,9 @@ use serde_json::Value;
 use super::client::SolidcraftServer;
 
 /// One command of a script, as `SolidCraft`'s `batch` tool and `solidcraft-cli run` take it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CadCommand {
     /// Command id, for example `solid.extrude`.
     pub command: String,
@@ -32,6 +33,7 @@ impl CadCommand {
 /// Where a command script comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ScriptSource {
     /// The commands themselves.
     Commands(Vec<CadCommand>),
@@ -42,6 +44,7 @@ pub enum ScriptSource {
 
 /// An export format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ExportFormat {
     /// Exact geometry, `.step`.
     #[serde(rename = "step")]
@@ -76,6 +79,7 @@ fn all_formats() -> Vec<ExportFormat> {
 /// How closely a mesh export follows curved faces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum MeshQuality {
     /// The coarsest, `SolidCraft`'s default.
     Standard,
@@ -87,6 +91,7 @@ pub enum MeshQuality {
 
 /// How to render a preview.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PreviewSettings {
     /// Standard view (`iso`, `front`, `top`, …) or a view saved in the design.
     #[serde(default = "default_view")]
@@ -123,6 +128,7 @@ impl Default for PreviewSettings {
 
 /// Asks which tools the server offers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ListToolsSpec {
     /// The server.
     pub server: SolidcraftServer,
@@ -130,8 +136,20 @@ pub struct ListToolsSpec {
     pub run_dir: PathBuf,
 }
 
+impl ListToolsSpec {
+    /// Lists the tools of `server`, confined to `run_dir`.
+    #[must_use]
+    pub fn new(server: SolidcraftServer, run_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            server,
+            run_dir: run_dir.into(),
+        }
+    }
+}
+
 /// Builds a part from a command script, then exports, measures and renders it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BuildPartSpec {
     /// The server.
     pub server: SolidcraftServer,
@@ -175,7 +193,8 @@ impl BuildPartSpec {
 }
 
 /// Exports a design or model that is already in the run folder.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExportSpec {
     /// The server.
     pub server: SolidcraftServer,
@@ -194,8 +213,29 @@ pub struct ExportSpec {
     pub quality: Option<MeshQuality>,
 }
 
+impl ExportSpec {
+    /// Exports `model` in every format as `name`, at the server's default quality.
+    #[must_use]
+    pub fn new(
+        server: SolidcraftServer,
+        run_dir: impl Into<PathBuf>,
+        model: impl Into<PathBuf>,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            server,
+            run_dir: run_dir.into(),
+            model: model.into(),
+            name: name.into(),
+            formats: all_formats(),
+            quality: None,
+        }
+    }
+}
+
 /// Measures a design or model that is already in the run folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MeasureSpec {
     /// The server.
     pub server: SolidcraftServer,
@@ -205,8 +245,25 @@ pub struct MeasureSpec {
     pub model: PathBuf,
 }
 
+impl MeasureSpec {
+    /// Measures `model`.
+    #[must_use]
+    pub fn new(
+        server: SolidcraftServer,
+        run_dir: impl Into<PathBuf>,
+        model: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            server,
+            run_dir: run_dir.into(),
+            model: model.into(),
+        }
+    }
+}
+
 /// Renders a design or model that is already in the run folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RenderSpec {
     /// The server.
     pub server: SolidcraftServer,
@@ -221,8 +278,28 @@ pub struct RenderSpec {
     pub preview: PreviewSettings,
 }
 
+impl RenderSpec {
+    /// Renders `model` as `<name>.png` with the default view and size.
+    #[must_use]
+    pub fn new(
+        server: SolidcraftServer,
+        run_dir: impl Into<PathBuf>,
+        model: impl Into<PathBuf>,
+        name: impl Into<String>,
+    ) -> Self {
+        Self {
+            server,
+            run_dir: run_dir.into(),
+            model: model.into(),
+            name: name.into(),
+            preview: PreviewSettings::default(),
+        }
+    }
+}
+
 /// One tool of the server.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolInfo {
     /// Tool name.
     pub name: String,
@@ -234,6 +311,7 @@ pub struct ToolInfo {
 
 /// What the server offers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ToolList {
     /// The server's name.
     pub server_name: String,
@@ -245,6 +323,7 @@ pub struct ToolList {
 
 /// An axis-aligned box in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BoundingBox {
     /// Lowest corner `[x, y, z]`.
     pub min: [f64; 3],
@@ -281,6 +360,7 @@ fn per_axis(left: [f64; 3], right: [f64; 3], pick: fn(f64, f64) -> f64) -> [f64;
 
 /// Measurements of one body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BodyMeasurement {
     /// Body name.
     pub name: String,
@@ -308,6 +388,7 @@ pub struct BodyMeasurement {
 
 /// Measurements of a whole design.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Measurement {
     /// Every body. Never empty.
     pub bodies: Vec<BodyMeasurement>,
@@ -319,6 +400,7 @@ pub struct Measurement {
 
 /// A written export.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExportedFile {
     /// Its format.
     pub format: ExportFormat,
@@ -330,6 +412,7 @@ pub struct ExportedFile {
 
 /// A rendered picture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Preview {
     /// The PNG file.
     pub path: PathBuf,
@@ -341,6 +424,7 @@ pub struct Preview {
 
 /// A built part.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct BuiltPart {
     /// The run folder (canonical).
     pub run_dir: PathBuf,

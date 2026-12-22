@@ -17,13 +17,13 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 /// An A1 mini start sequence reduced to the lines the guards look for.
-pub const A1_START: &str = ";===== machine: A1 mini =========================\n\
+pub(crate) const A1_START: &str = ";===== machine: A1 mini =========================\n\
 M140 S65\nM190 S65\nM109 S220\nG28\nM620 S0A   ; switch material if AMS exist\nT0\nM621 S0A\n";
-pub const A1_END: &str = "M991 S0 P-1\nM104 S0 ; turn off hotend\nM140 S0\n";
-pub const A1_LAYER: &str = "M73 L1\nM991 S0 P0 ;notify layer change\n";
+pub(crate) const A1_END: &str = "M991 S0 P-1\nM104 S0 ; turn off hotend\nM140 S0\n";
+pub(crate) const A1_LAYER: &str = "M73 L1\nM991 S0 P0 ;notify layer change\n";
 
 /// G-code laid out the way `OrcaSlicer` writes it: the config block repeats the preset G-code.
-pub fn gcode(start: &str, layer: &str, end: &str) -> String {
+pub(crate) fn gcode(start: &str, layer: &str, end: &str) -> String {
     format!(
         "; HEADER_BLOCK_START\n; model printing time: 31m 27s; total estimated time: 37m 26s\n\
          ; total layer number: 200\n; HEADER_BLOCK_END\n; CONFIG_BLOCK_START\n\
@@ -33,7 +33,7 @@ pub fn gcode(start: &str, layer: &str, end: &str) -> String {
 }
 
 /// Writes a `.gcode.3mf` with the given plates and `slice_info.config` metadata.
-pub fn write_3mf(path: &Path, plates: &[&str], estimate: bool, slot: u8) {
+pub(crate) fn write_3mf(path: &Path, plates: &[&str], estimate: bool, slot: u8) {
     let estimate = if estimate {
         r#"<metadata key="prediction" value="2246"/><metadata key="weight" value="11.53"/>"#
     } else {
@@ -159,7 +159,7 @@ fn run_orca(mode: &str, log: &Path, args: &[String]) -> i32 {
 }
 
 /// Runs as a fake if the arguments ask for it. Returns `false` for a normal test run.
-pub async fn run_if_requested() -> bool {
+pub(crate) async fn run_if_requested() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [kind, mode, log, rest @ ..] = args.as_slice() else {
         return false;

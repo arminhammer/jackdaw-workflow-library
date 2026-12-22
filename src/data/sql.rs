@@ -2,44 +2,226 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
 use jackdaw::prelude::*;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tracing::Instrument as _;
 
 use super::duckdb::{
-    DuckConfig, DuckError, Param, Params, note_start, query_json_rows, run_script,
-    run_script_profiled, run_session,
+    DuckConfig, Param, Params, QueryError, ScriptError, SessionError, note_start, query_json_rows,
+    run_script, run_script_profiled, run_session,
 };
 use super::obs;
+use crate::error::{canonical_error, discard, with_cause};
 
-/// Errors returned by SQL step and query workflows.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum DataError {
-    /// A transient or DuckDB execution error that may succeed on retry.
-    #[error("retryable data error: {0}")]
-    Retryable(String),
-    /// A permanent error (missing template, bad placeholder, missing expected output).
-    #[error("data step failed: {0}")]
-    Fatal(String),
+#[derive(Debug)]
+pub(crate) enum RenderKind {
+    Missing(String),
+    Unused(String),
 }
 
-impl DataError {
+impl std::fmt::Display for RenderKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(name) => write!(
+                f,
+                "the template's placeholder @{name}@ has no value (missing placeholder {name})"
+            ),
+            Self::Unused(name) => write!(
+                f,
+                "the value {name} is not used by the template (unused value {name})"
+            ),
+        }
+    }
+}
+
+canonical_error!(
+    /// A template and its values do not match.
+    RenderError,
+    RenderKind
+);
+
+impl RenderError {
+    /// The placeholder without a value, if that is what went wrong.
+    #[must_use]
+    pub fn missing(&self) -> Option<&str> {
+        match &self.kind {
+            RenderKind::Missing(name) => Some(name),
+            RenderKind::Unused(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StepKind {
+    NoTemplate(String),
+    Render(String),
+    Io(PathBuf),
+    Run { step: String, permanent: bool },
+    MissingOutput { step: String, output: String },
+}
+
+impl std::fmt::Display for StepKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTemplate(name) => write!(f, "no SQL template {name}"),
+            Self::Render(step) | Self::Run { step, .. } => write!(f, "SQL step {step}"),
+            Self::Io(path) => write!(f, "{}", path.display()),
+            Self::MissingOutput { step, output } => {
+                write!(f, "SQL step {step} finished without writing {output}")
+            }
+        }
+    }
+}
+
+canonical_error!(
+    /// A SQL step failed.
+    StepError,
+    StepKind
+);
+with_cause!(StepError, StepKind);
+
+impl StepError {
+    /// Running the same step again may succeed.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            StepKind::Io(_)
+                | StepKind::Run {
+                    permanent: false,
+                    ..
+                }
+        )
+    }
+
     /// Converts this error into a [`TaskError`], preserving retryability.
     #[must_use]
     pub fn into_task_error(self) -> TaskError {
-        match self {
-            Self::Retryable(msg) => TaskError::retryable(msg),
-            Self::Fatal(msg) => TaskError::non_retryable(msg),
+        if self.is_retryable() {
+            TaskError::retryable(self)
+        } else {
+            TaskError::non_retryable(self)
         }
+    }
+}
+
+/// Why the DuckDB part of a step failed.
+enum RunFailure {
+    Session(SessionError),
+    Script(ScriptError),
+}
+
+impl From<SessionError> for RunFailure {
+    fn from(e: SessionError) -> Self {
+        Self::Session(e)
+    }
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(e) => e.fmt(f),
+            Self::Script(e) => e.fmt(f),
+        }
+    }
+}
+
+impl RunFailure {
+    fn into_step_error(self, step: &str) -> StepError {
+        let step = step.to_string();
+        match self {
+            Self::Session(e) => StepError::caused_by(
+                StepKind::Run {
+                    step,
+                    permanent: false,
+                },
+                e,
+            ),
+            Self::Script(e) => StepError::caused_by(
+                StepKind::Run {
+                    step,
+                    permanent: e.is_bad_param(),
+                },
+                e,
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum QueryJsonKind {
+    Query,
+}
+
+impl std::fmt::Display for QueryJsonKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("retryable data error")
+    }
+}
+
+canonical_error!(
+    /// [`query_json`] failed. Retrying may succeed.
+    QueryJsonError,
+    QueryJsonKind
+);
+with_cause!(QueryJsonError, QueryJsonKind);
+
+impl QueryJsonError {
+    /// Converts this error into a retryable [`TaskError`].
+    #[must_use]
+    pub fn into_task_error(self) -> TaskError {
+        TaskError::retryable(self)
+    }
+}
+
+impl From<SessionError> for QueryJsonError {
+    fn from(e: SessionError) -> Self {
+        Self::caused_by(QueryJsonKind::Query, e)
+    }
+}
+
+impl From<QueryError> for QueryJsonError {
+    fn from(e: QueryError) -> Self {
+        Self::caused_by(QueryJsonKind::Query, e)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum FieldKind {
+    Missing(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for FieldKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(name) => write!(f, "the query result has no {name} column"),
+            Self::Invalid(name) => write!(f, "column {name} has the wrong type"),
+        }
+    }
+}
+
+canonical_error!(
+    /// A column of a query result could not be read.
+    FieldError,
+    FieldKind
+);
+with_cause!(FieldError, FieldKind);
+
+impl FieldError {
+    /// The row has no such column.
+    #[must_use]
+    pub const fn is_missing(&self) -> bool {
+        matches!(self.kind, FieldKind::Missing(_))
     }
 }
 
 /// Placeholder value substituted into `@NAME@` markers by [`render_sql`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SqlValue {
     /// Substituted verbatim (for numbers or identifiers).
     Raw(String),
@@ -51,6 +233,7 @@ pub enum SqlValue {
 
 /// Source of SQL text for a [`SqlStep`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SqlSource {
     /// Built-in template name (without `.sql`) looked up in a caller-supplied template table.
     Template(String),
@@ -60,6 +243,7 @@ pub enum SqlSource {
 
 /// Specification for a single idempotent DuckDB SQL step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SqlStep {
     /// Working directory where the SQL runs and relative paths resolve.
     pub dir: PathBuf,
@@ -85,6 +269,28 @@ pub struct SqlStep {
 }
 
 impl SqlStep {
+    /// A step named `name` running `sql` in `dir`, with no values, outputs or limits.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>, name: impl Into<String>, sql: SqlSource) -> Self {
+        Self {
+            dir: dir.into(),
+            name: name.into(),
+            sql,
+            vars: BTreeMap::new(),
+            env: BTreeMap::new(),
+            outputs: Vec::new(),
+            memory: None,
+            temp: None,
+        }
+    }
+
+    /// Sets the output files the step must write.
+    #[must_use]
+    pub fn with_outputs(mut self, outputs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.outputs = outputs.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Returns a copy of this step using a different named template.
     #[must_use]
     pub fn with_template(mut self, template: &str) -> Self {
@@ -95,6 +301,7 @@ impl SqlStep {
 
 /// Outcome of executing a [`SqlStep`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SqlOutcome {
     /// Step name.
     pub step: String,
@@ -115,39 +322,52 @@ pub fn env_params<'a>(env: impl IntoIterator<Item = (&'a String, &'a String)>) -
         .collect()
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "a constant pattern that fails to compile is a programming bug (M-PANIC-ON-BUG)"
+)]
+static PLACEHOLDER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"@([A-Z][A-Z0-9_]*)@").expect("the placeholder pattern is valid")
+});
+
 /// Renders `@NAME@` placeholders in `template` using `vars`.
 ///
 /// # Errors
 ///
-/// Returns an error if any `@NAME@` placeholder has no entry in `vars` or any key in `vars` is
-/// unused by `template`.
-pub fn render_sql(template: &str, vars: &BTreeMap<String, SqlValue>) -> anyhow::Result<String> {
-    let re = regex::Regex::new(r"@([A-Z][A-Z0-9_]*)@").map_err(|e| anyhow::anyhow!("{e}"))?;
-    let used: std::collections::BTreeSet<&str> = re
-        .captures_iter(template)
-        .filter_map(|c| c.get(1))
-        .map(|m| m.as_str())
-        .collect();
-    if let Some(missing) = used.iter().find(|n| !vars.contains_key(**n)) {
-        anyhow::bail!(
-            "the template's placeholder @{missing}@ has no value (missing placeholder {missing})"
-        );
-    }
-    if let Some(unused) = vars.keys().find(|k| !used.contains(k.as_str())) {
-        anyhow::bail!("the value {unused} is not used by the template (unused value {unused})");
-    }
+/// Returns [`RenderError`] if any `@NAME@` placeholder has no entry in `vars` or any key in
+/// `vars` is unused by `template`.
+pub fn render_sql(
+    template: &str,
+    vars: &BTreeMap<String, SqlValue>,
+) -> Result<String, RenderError> {
     let quote = |p: &str| p.replace('\'', "''");
-    Ok(re
-        .replace_all(template, |c: &regex::Captures<'_>| match &vars[&c[1]] {
-            SqlValue::Raw(v) => v.clone(),
-            SqlValue::Path(p) => quote(p),
-            SqlValue::Files(fs) => fs
-                .iter()
-                .map(|f| format!("'{}'", quote(f)))
-                .collect::<Vec<_>>()
-                .join(", "),
-        })
-        .into_owned())
+    let mut used = std::collections::BTreeSet::new();
+    let mut missing = None;
+    let rendered = PLACEHOLDER.replace_all(template, |c: &regex::Captures<'_>| {
+        let name = c.get(1).map_or("", |m| m.as_str());
+        if let Some((key, value)) = vars.get_key_value(name) {
+            used.insert(key);
+            match value {
+                SqlValue::Raw(v) => v.clone(),
+                SqlValue::Path(p) => quote(p),
+                SqlValue::Files(fs) => fs
+                    .iter()
+                    .map(|f| format!("'{}'", quote(f)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        } else {
+            missing.get_or_insert_with(|| name.to_string());
+            String::new()
+        }
+    });
+    if let Some(name) = missing {
+        return Err(RenderError::new(RenderKind::Missing(name)));
+    }
+    if let Some(name) = vars.keys().find(|k| !used.contains(k)) {
+        return Err(RenderError::new(RenderKind::Unused(name.clone())));
+    }
+    Ok(rendered.into_owned())
 }
 
 fn tail(text: &str, n: usize) -> String {
@@ -161,12 +381,12 @@ fn tail(text: &str, n: usize) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`DataError::Fatal`] on missing templates, bad placeholders, or missing expected
-/// outputs, and [`DataError::Retryable`] on DuckDB execution or I/O failures.
+/// Returns [`StepError`]; [`StepError::is_retryable`] holds for DuckDB execution and I/O
+/// failures, not for missing templates, bad placeholders, or missing expected outputs.
 pub async fn run_sql_step(
     step: &SqlStep,
     templates: &[(&str, &str)],
-) -> Result<SqlOutcome, DataError> {
+) -> Result<SqlOutcome, StepError> {
     let span = obs::step_span(&step.name, &step.dir, step.memory.as_deref());
     let r = step_inner(step, templates, &span)
         .instrument(span.clone())
@@ -178,55 +398,96 @@ pub async fn run_sql_step(
     r
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-flow step setup, DuckDB session, telemetry, and cleanup"
-)]
+fn skipped(step: &SqlStep, span: &tracing::Span) -> SqlOutcome {
+    if obs::active() {
+        span.record("skipped", true);
+        metrics::counter!(
+            "pipeline_sql_steps_skipped_total",
+            "step" => obs::step_base(&step.name).to_string()
+        )
+        .increment(1);
+    }
+    SqlOutcome {
+        step: step.name.clone(),
+        skipped: true,
+        outputs: step.outputs.clone(),
+        seconds: 0.0,
+    }
+}
+
+fn body_of(step: &SqlStep, templates: &[(&str, &str)]) -> Result<String, StepError> {
+    let text = match &step.sql {
+        SqlSource::Template(name) => templates
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| *t)
+            .ok_or_else(|| StepError::new(StepKind::NoTemplate(name.clone())))?,
+        SqlSource::Inline(s) => s.as_str(),
+    };
+    render_sql(text, &step.vars)
+        .map_err(|e| StepError::caused_by(StepKind::Render(step.name.clone()), e))
+}
+
+/// Records what a step cost, from the sampler's peaks and the statement profiles.
+fn record_telemetry(
+    span: &tracing::Span,
+    name: &str,
+    seconds: f64,
+    sampled: (u64, u64),
+    stmts: &[obs::StmtProfile],
+) {
+    let prof = obs::StepProfile::of(stmts);
+    let mem = sampled.0.max(prof.peak_buffer_bytes);
+    let spill = sampled.1.max(prof.peak_temp_bytes);
+    span.record("duckdb_memory_peak_bytes", mem);
+    span.record("spill_peak_bytes", spill);
+    span.record("cpu_time_s", prof.cpu_s);
+    span.record("wall_s", prof.wall_s);
+    span.record("parallelism", prof.parallelism());
+    span.record("bytes_read", prof.bytes_read);
+    span.record("bytes_written", prof.bytes_written);
+    span.record("rows_scanned", prof.rows_scanned);
+    obs::step_metrics(name, seconds, mem, spill, &prof);
+}
+
+fn record_operators(span: &tracing::Span, stmts: &[obs::StmtProfile]) {
+    span.in_scope(|| {
+        for st in stmts {
+            for o in &st.operators {
+                tracing::info!(
+                    name: "operator",
+                    operator = %o.name,
+                    seconds = o.seconds,
+                    rows = o.rows,
+                    statement = u64::try_from(st.statement).unwrap_or(u64::MAX)
+                );
+            }
+        }
+    });
+}
+
 async fn step_inner(
     step: &SqlStep,
     templates: &[(&str, &str)],
     span: &tracing::Span,
-) -> Result<SqlOutcome, DataError> {
+) -> Result<SqlOutcome, StepError> {
     let started = std::time::Instant::now();
-    let done = |skipped| {
-        if obs::active() {
-            span.record("skipped", skipped);
-            if skipped {
-                metrics::counter!(
-                    "pipeline_sql_steps_skipped_total",
-                    "step" => obs::step_base(&step.name).to_string()
-                )
-                .increment(1);
-            }
-        }
-        SqlOutcome {
-            step: step.name.clone(),
-            skipped,
-            outputs: step.outputs.clone(),
-            seconds: if skipped {
-                0.0
-            } else {
-                started.elapsed().as_secs_f64()
-            },
-        }
-    };
-
     let logs = step.dir.join("logs");
     let running = logs.join(format!("{}.running", step.name));
     if !step.outputs.is_empty()
         && step.outputs.iter().all(|o| step.dir.join(o).exists())
         && !running.exists()
     {
-        return Ok(done(true));
+        return Ok(skipped(step, span));
     }
 
-    for o in &step.outputs {
-        let _ = std::fs::remove_file(step.dir.join(o));
-    }
-    std::fs::create_dir_all(&logs)
-        .map_err(|e| DataError::Retryable(format!("{}: {e}", logs.display())))?;
-    std::fs::write(&running, "")
-        .map_err(|e| DataError::Retryable(format!("{}: {e}", running.display())))?;
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        |e: std::io::Error| StepError::caused_by(StepKind::Io(path), e)
+    };
+    remove_outputs(&step.dir, &step.outputs);
+    std::fs::create_dir_all(&logs).map_err(io(&logs))?;
+    std::fs::write(&running, "").map_err(io(&running))?;
 
     let mut cleanup = Cleanup {
         dir: step.dir.clone(),
@@ -234,17 +495,7 @@ async fn step_inner(
         armed: true,
     };
 
-    let text = match &step.sql {
-        SqlSource::Template(name) => templates
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, t)| *t)
-            .ok_or_else(|| DataError::Fatal(format!("no SQL template {name}")))?,
-        SqlSource::Inline(s) => s.as_str(),
-    };
-    let body = render_sql(text, &step.vars)
-        .map_err(|e| DataError::Fatal(format!("{}: {e:#}", step.name)))?;
-
+    let body = body_of(step, templates)?;
     let mut params = env_params(&step.env);
     if let Some(m) = &step.memory {
         params.insert("env_duckdb_memory".into(), Param::Text(m.clone()));
@@ -259,12 +510,9 @@ async fn step_inner(
     );
 
     note_start(&step.dir);
-    let cfg = DuckConfig {
-        memory_limit: step.memory.clone(),
-        temp_directory: Some(temp),
-        dir: Some(step.dir.clone()),
-        ..Default::default()
-    };
+    let mut cfg = DuckConfig::in_dir(&step.dir);
+    cfg.memory_limit.clone_from(&step.memory);
+    cfg.temp_directory = Some(temp);
     let (dir, outputs) = (step.dir.clone(), step.outputs.clone());
     let (in_span, name) = (span.clone(), step.name.clone());
 
@@ -277,44 +525,26 @@ async fn step_inner(
             run_script(s.conn, &body, &params)
         };
         if let Some(sampler) = sampler {
-            let (sampled_mem, sampled_spill) = sampler.finish(s.conn);
-            let prof = obs::StepProfile::of(&stmts);
-            let mem = sampled_mem.max(prof.peak_buffer_bytes);
-            let spill = sampled_spill.max(prof.peak_temp_bytes);
-            in_span.record("duckdb_memory_peak_bytes", mem);
-            in_span.record("spill_peak_bytes", spill);
-            in_span.record("cpu_time_s", prof.cpu_s);
-            in_span.record("wall_s", prof.wall_s);
-            in_span.record("parallelism", prof.parallelism());
-            in_span.record("bytes_read", prof.bytes_read);
-            in_span.record("bytes_written", prof.bytes_written);
-            in_span.record("rows_scanned", prof.rows_scanned);
+            let peaks = sampler.finish(s.conn);
+            record_telemetry(
+                &in_span,
+                &name,
+                started.elapsed().as_secs_f64(),
+                peaks,
+                &stmts,
+            );
             if r.is_ok() {
                 in_span.record("rows_out", obs::parquet_rows(s.conn, &outputs));
                 if obs::profile_operators() {
-                    in_span.in_scope(|| {
-                        for st in &stmts {
-                            for o in &st.operators {
-                                tracing::info!(
-                                    name: "operator",
-                                    operator = %o.name,
-                                    seconds = o.seconds,
-                                    rows = o.rows,
-                                    statement = st.statement as u64
-                                );
-                            }
-                        }
-                    });
+                    record_operators(&in_span, &stmts);
                 }
             }
-            obs::step_metrics(&name, started.elapsed().as_secs_f64(), mem, spill, &prof);
         }
-        if r.is_err() || cancelled.load(Ordering::SeqCst) {
-            for o in &outputs {
-                let _ = std::fs::remove_file(dir.join(o));
-            }
+        // The script may have written outputs after the dropped caller cleaned up.
+        if cancelled.load(Ordering::SeqCst) {
+            remove_outputs(&dir, &outputs);
         }
-        r
+        r.map_err(RunFailure::Script)
     })
     .await;
 
@@ -322,30 +552,35 @@ async fn step_inner(
         Ok(l) => l.text.clone(),
         Err(e) => e.to_string(),
     };
-    let _ = std::fs::write(logs.join(format!("{}.log", step.name)), log);
-
-    result.map_err(|e| {
-        let msg = format!("SQL step {}: {e}", step.name);
-        if matches!(e, DuckError::BadParam(_)) {
-            DataError::Fatal(msg)
-        } else {
-            DataError::Retryable(msg)
-        }
-    })?;
+    let log_path = logs.join(format!("{}.log", step.name));
+    std::fs::write(&log_path, log).map_err(io(&log_path))?;
+    result.map_err(|e| e.into_step_error(&step.name))?;
 
     if let Some(missing) = step.outputs.iter().find(|o| !step.dir.join(o).exists()) {
-        return Err(DataError::Fatal(format!(
-            "SQL step {} finished without writing {missing}",
-            step.name
-        )));
+        return Err(StepError::new(StepKind::MissingOutput {
+            step: step.name.clone(),
+            output: missing.clone(),
+        }));
     }
 
     cleanup.armed = false;
-    let _ = std::fs::remove_file(&running);
+    discard(&running);
+    let seconds = started.elapsed().as_secs_f64();
     if obs::active() {
-        span.record("seconds", started.elapsed().as_secs_f64());
+        span.record("seconds", seconds);
     }
-    Ok(done(false))
+    Ok(SqlOutcome {
+        step: step.name.clone(),
+        skipped: false,
+        outputs: step.outputs.clone(),
+        seconds,
+    })
+}
+
+fn remove_outputs(dir: &Path, outputs: &[String]) {
+    for o in outputs {
+        discard(&dir.join(o));
+    }
 }
 
 struct Cleanup {
@@ -357,9 +592,7 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if self.armed {
-            for o in &self.outputs {
-                let _ = std::fs::remove_file(self.dir.join(o));
-            }
+            remove_outputs(&self.dir, &self.outputs);
         }
     }
 }
@@ -368,37 +601,38 @@ impl Drop for Cleanup {
 ///
 /// # Errors
 ///
-/// Returns [`DataError::Retryable`] if DuckDB fails to execute the query.
+/// Returns [`QueryJsonError`] if DuckDB fails to execute the query.
 pub async fn query_json(
     dir: &Path,
     sql: &str,
-) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, DataError> {
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, QueryJsonError> {
     let sql = sql.to_string();
     run_session(DuckConfig::in_dir(dir), move |s, _| {
-        query_json_rows(s.conn, &sql)
+        query_json_rows(s.conn, &sql).map_err(QueryJsonError::from)
     })
     .await
-    .map_err(|e| DataError::Retryable(e.to_string()))
 }
 
 /// Extracts and deserializes column `name` from a JSON row returned by [`query_json`].
 ///
 /// # Errors
 ///
-/// Returns [`DataError::Fatal`] if the column is missing or cannot be deserialized into `T`.
+/// Returns [`FieldError`] if the column is missing or cannot be deserialized into `T`.
 pub fn field<T: serde::de::DeserializeOwned>(
     row: &serde_json::Map<String, serde_json::Value>,
     name: &str,
-) -> Result<T, DataError> {
+) -> Result<T, FieldError> {
     let v = row
         .get(name)
         .cloned()
-        .ok_or_else(|| DataError::Fatal(format!("the query result has no {name} column")))?;
-    serde_json::from_value(v).map_err(|e| DataError::Fatal(format!("column {name}: {e}")))
+        .ok_or_else(|| FieldError::new(FieldKind::Missing(name.to_string())))?;
+    serde_json::from_value(v)
+        .map_err(|e| FieldError::caused_by(FieldKind::Invalid(name.to_string()), e))
 }
 
 /// Input for [`QueryJson`] and [`QueryJsonTask`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QueryJsonInput {
     /// Working directory where relative paths in `sql` resolve.
     pub dir: PathBuf,
@@ -406,47 +640,80 @@ pub struct QueryJsonInput {
     pub sql: String,
 }
 
-/// Jackdaw task that executes an inline [`SqlStep`].
-///
-/// # Errors
-///
-/// Returns a [`TaskError`] if the SQL step fails.
-#[task(name = "jwl.run_sql_step")]
-pub async fn run_sql_step_task(step: SqlStep) -> Result<SqlOutcome, TaskError> {
-    run_sql_step(&step, &[])
-        .await
-        .map_err(DataError::into_task_error)
+impl QueryJsonInput {
+    /// A query `sql` to run in `dir`.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>, sql: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            sql: sql.into(),
+        }
+    }
 }
 
-/// Jackdaw task that executes [`query_json`].
-///
-/// # Errors
-///
-/// Returns a [`TaskError`] if the query fails.
-#[task(name = "jwl.query_json")]
-pub async fn query_json_task(
-    input: QueryJsonInput,
-) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, TaskError> {
-    query_json(&input.dir, &input.sql)
-        .await
-        .map_err(DataError::into_task_error)
+pub use tasks::{QueryJsonTask, RunSqlStepTask, query_json_task, run_sql_step_task};
+
+mod tasks {
+    #![expect(
+        clippy::exhaustive_structs,
+        reason = "the #[task] macro generates an exhaustive unit struct"
+    )]
+    use super::{QueryJsonError, QueryJsonInput, SqlOutcome, SqlStep, StepError};
+    use super::{query_json, run_sql_step};
+    use jackdaw::prelude::*;
+
+    /// Jackdaw task that executes an inline [`SqlStep`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TaskError`] if the SQL step fails.
+    #[task(name = "jwl.run_sql_step")]
+    pub async fn run_sql_step_task(step: SqlStep) -> Result<SqlOutcome, TaskError> {
+        run_sql_step(&step, &[])
+            .await
+            .map_err(StepError::into_task_error)
+    }
+
+    /// Jackdaw task that executes [`query_json`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TaskError`] if the query fails.
+    #[task(name = "jwl.query_json")]
+    pub async fn query_json_task(
+        input: QueryJsonInput,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, TaskError> {
+        query_json(&input.dir, &input.sql)
+            .await
+            .map_err(QueryJsonError::into_task_error)
+    }
 }
 
 /// Durable Jackdaw workflow for executing a single inline [`SqlStep`].
 #[workflow(namespace = "jwl", name = "run-sql-step", version = "1.0.0")]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct RunSqlStep;
 
 /// Durable Jackdaw workflow that runs a sequence of [`SqlStep`]s as child [`RunSqlStep`]
 /// workflows.
 #[workflow(namespace = "jwl", name = "run-sql-pipeline", version = "1.0.0")]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct RunSqlPipeline;
 
 /// Durable Jackdaw workflow that executes a DuckDB query and returns JSON rows.
 #[workflow(namespace = "jwl", name = "query-json", version = "1.0.0")]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct QueryJson;
 
 mod workflow_impls {
-    #![allow(missing_docs)]
+    #![expect(missing_docs, reason = "workflow macros generate undocumented items")]
+    #![expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the #[workflow_methods] macro fixes the `run` signature"
+    )]
     use super::{
         QueryJson, QueryJsonInput, QueryJsonTask, RunSqlPipeline, RunSqlStep, RunSqlStepTask,
         SqlOutcome, SqlStep,
@@ -533,10 +800,10 @@ macro_rules! sql_steps {
         ///
         /// # Errors
         ///
-        /// Returns [`DataError`]($crate::data::sql::DataError) if the step fails.
+        /// Returns [`StepError`]($crate::data::sql::StepError) if the step fails.
         pub async fn run_sql_step(
             step: &SqlStep,
-        ) -> Result<SqlOutcome, $crate::data::sql::DataError> {
+        ) -> Result<SqlOutcome, $crate::data::sql::StepError> {
             $crate::data::sql::run_sql_step(step, TEMPLATES).await
         }
 
@@ -551,7 +818,7 @@ macro_rules! sql_steps {
         ) -> Result<SqlOutcome, ::jackdaw::prelude::TaskError> {
             run_sql_step(&step)
                 .await
-                .map_err($crate::data::sql::DataError::into_task_error)
+                .map_err($crate::data::sql::StepError::into_task_error)
         }
     };
 }

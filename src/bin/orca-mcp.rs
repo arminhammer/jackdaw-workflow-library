@@ -38,10 +38,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<OrcaServer, String> {
     }
     let mut command = vec![slicer];
     command.append(&mut leading);
-    Ok(OrcaServer {
-        slicer: command,
-        presets: Presets::new(profiles),
-    })
+    Ok(OrcaServer::new(command, Presets::new(profiles)))
 }
 
 #[tokio::main]

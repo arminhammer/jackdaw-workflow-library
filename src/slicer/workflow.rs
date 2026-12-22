@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use tokio::time::error::Elapsed;
+
 use jackdaw::prelude::*;
 use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
@@ -62,6 +64,7 @@ impl SlicerError {
 
 /// How to start the MCP server (stdio transport).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ServerCommand {
     /// Program to run, for example `orca-mcp`.
     pub command: String,
@@ -94,7 +97,8 @@ impl ServerCommand {
 }
 
 /// What to slice and how.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SliceSpec {
     /// The slicer MCP server.
     pub server: ServerCommand,
@@ -126,8 +130,35 @@ const fn default_timeout_s() -> u64 {
     600
 }
 
+impl SliceSpec {
+    /// Slices `model` into `output` with the named presets, which hold the filament in `ams_slot`.
+    #[must_use]
+    pub fn new(
+        server: ServerCommand,
+        model: impl Into<PathBuf>,
+        output: impl Into<PathBuf>,
+        presets: (&str, &str, &str),
+        ams_slot: u8,
+    ) -> Self {
+        let (machine, process, filament) = presets;
+        Self {
+            server,
+            model: model.into(),
+            output: output.into(),
+            machine: machine.to_owned(),
+            process: process.to_owned(),
+            filament: filament.to_owned(),
+            ams_slot,
+            filament_type: None,
+            bed_type: None,
+            timeout_s: default_timeout_s(),
+        }
+    }
+}
+
 /// A slice that passed every check.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SliceOutcome {
     /// The sliced `.gcode.3mf`.
     pub sliced_file: PathBuf,
@@ -236,7 +267,7 @@ async fn call_server(spec: &SliceSpec, output: &Path) -> Result<(), SlicerError>
 
     let limit = Duration::from_secs(spec.timeout_s).saturating_add(ANSWER_GRACE);
     let started = Instant::now();
-    let timed_out = || {
+    let timed_out = |_: Elapsed| {
         SlicerError::Retryable(format!(
             "the slicer MCP call timed out after {}s",
             spec.timeout_s
@@ -244,7 +275,7 @@ async fn call_server(spec: &SliceSpec, output: &Path) -> Result<(), SlicerError>
     };
     let client = tokio::time::timeout(limit, ().serve(transport))
         .await
-        .map_err(|_| timed_out())?
+        .map_err(timed_out)?
         .map_err(|e| SlicerError::Retryable(format!("MCP initialize failed: {e}")))?;
     let request = CallToolRequestParams::new(spec.server.tool.clone()).with_arguments(arguments);
     let answer = tokio::time::timeout(
@@ -253,9 +284,9 @@ async fn call_server(spec: &SliceSpec, output: &Path) -> Result<(), SlicerError>
     )
     .await;
     // Closing the transport lets the server stop its slicer before it is killed.
-    let _ = client.cancel().await;
+    drop(client.cancel().await);
 
-    let result = answer.map_err(|_| timed_out())?.map_err(|e| {
+    let result = answer.map_err(timed_out)?.map_err(|e| {
         if matches!(e, ServiceError::McpError(_)) {
             SlicerError::Tool(e.to_string())
         } else {
@@ -353,24 +384,45 @@ pub async fn slice_model(spec: &SliceSpec) -> Result<SliceOutcome, SlicerError> 
     })
 }
 
-/// Jackdaw task that executes [`slice_model`].
-///
-/// # Errors
-///
-/// Returns a [`TaskError`] (retryable or non-retryable) if slicing fails.
-#[task(name = "jwl.slice_model")]
-pub async fn slice_model_task(spec: SliceSpec) -> Result<SliceOutcome, TaskError> {
-    slice_model(&spec)
-        .await
-        .map_err(SlicerError::into_task_error)
+pub use tasks::SliceModelTask;
+
+mod tasks {
+    #![expect(
+        clippy::exhaustive_structs,
+        reason = "the #[task] macro generates an exhaustive unit struct"
+    )]
+    #![expect(
+        unreachable_pub,
+        reason = "the #[task] macro gives the generated struct the function's visibility"
+    )]
+    use super::{SliceOutcome, SliceSpec, SlicerError, slice_model};
+    use jackdaw::prelude::*;
+
+    /// Jackdaw task that executes [`slice_model`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TaskError`] (retryable or non-retryable) if slicing fails.
+    #[task(name = "jwl.slice_model")]
+    pub async fn slice_model_task(spec: SliceSpec) -> Result<SliceOutcome, TaskError> {
+        slice_model(&spec)
+            .await
+            .map_err(SlicerError::into_task_error)
+    }
 }
 
 /// Durable Jackdaw workflow that slices one model through a slicer MCP server.
 #[workflow(namespace = "jwl", name = "slice-model", version = "1.0.0")]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct SliceModel;
 
 mod workflow_impls {
-    #![allow(missing_docs)]
+    #![expect(missing_docs, reason = "workflow macros generate undocumented items")]
+    #![expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the #[workflow_methods] macro fixes the `run` signature"
+    )]
     use super::{SliceModel, SliceModelTask, SliceOutcome, SliceSpec};
     use jackdaw::prelude::*;
 

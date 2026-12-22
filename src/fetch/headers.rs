@@ -12,7 +12,9 @@ use reqwest::{Client, Response, StatusCode, Url, redirect};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::download::{EnvHeader, Failure, FetchError, FetchSpec, part_path, remove_if_there};
+use super::download::{
+    EnvHeader, Failure, FetchError, FetchSpec, part_path, remove_if_there, timeout_of,
+};
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -28,18 +30,21 @@ struct Keys<'a> {
 pub(super) fn resolve(headers: &[EnvHeader]) -> Result<HeaderMap, FetchError> {
     let mut map = HeaderMap::new();
     for EnvHeader { name, env } in headers {
+        // The parse error says nothing the message does not.
         let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| FetchError::InvalidInput(format!("invalid header name: {name:?}")))?;
+            .ok()
+            .ok_or_else(|| FetchError::invalid(format!("invalid header name: {name:?}")))?;
         let value = std::env::var(env)
             .ok()
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
-                FetchError::Fatal(format!(
+                FetchError::fatal(format!(
                     "environment variable {env} is not set, is empty or is not UTF-8"
                 ))
             })?;
-        let mut value = HeaderValue::from_str(&value).map_err(|_| {
-            FetchError::Fatal(format!(
+        // The parse error may quote the value, which is a secret.
+        let mut value = HeaderValue::from_str(&value).ok().ok_or_else(|| {
+            FetchError::fatal(format!(
                 "environment variable {env} does not hold a valid header value"
             ))
         })?;
@@ -58,14 +63,12 @@ pub(super) async fn transfer(
     mirrors: &[String],
     part: &Path,
 ) -> Result<(), Failure> {
-    let timeout = Duration::from_secs_f64(spec.timeout_s.max(1.0));
+    let timeout = timeout_of(spec).map_err(Failure::Other)?;
     tokio::time::timeout(timeout, try_sources(spec, headers, primary, mirrors, part))
         .await
-        .unwrap_or_else(|_| {
-            Err(Failure::Other(FetchError::Retryable(format!(
-                "download timed out after {:.1}s: {primary}",
-                spec.timeout_s
-            ))))
+        .unwrap_or_else(|elapsed| {
+            let what = format!("download timed out after {:.1}s: {primary}", spec.timeout_s);
+            Err(Failure::Other(FetchError::retryable_because(what, elapsed)))
         })
 }
 
@@ -93,9 +96,9 @@ async fn try_sources(
                 .unwrap_or_else(|| gosh_dl::EngineConfig::default().user_agent),
         )
         .build()
-        .map_err(|e| Failure::Other(FetchError::Fatal(format!("building HTTP client: {e}"))))?;
+        .map_err(|e| Failure::Other(FetchError::fatal(format!("building HTTP client: {e}"))))?;
     let trusted = Url::parse(primary)
-        .map_err(|e| Failure::Other(FetchError::InvalidInput(format!("{primary}: {e}"))))?;
+        .map_err(|e| Failure::Other(FetchError::invalid(format!("{primary}: {e}"))))?;
     let keys = Keys {
         headers,
         origin: trusted.origin(),
@@ -109,7 +112,7 @@ async fn try_sources(
         match outcome {
             Ok(()) => {
                 return tokio::fs::rename(&partial, part).await.map_err(|e| {
-                    Failure::Other(FetchError::Retryable(format!(
+                    Failure::Other(FetchError::retryable(format!(
                         "moving {} into place: {e}",
                         partial.display()
                     )))
@@ -124,20 +127,16 @@ async fn try_sources(
         }
     }
 
-    let retryable = failures
-        .iter()
-        .any(|e| matches!(e, FetchError::Retryable(_)));
+    let retryable = failures.iter().any(FetchError::is_retryable);
     let message = failures
-        .into_iter()
-        .map(|e| match e {
-            FetchError::InvalidInput(m) | FetchError::Retryable(m) | FetchError::Fatal(m) => m,
-        })
+        .iter()
+        .map(FetchError::what)
         .collect::<Vec<_>>()
         .join("; ");
     let err = if retryable {
-        FetchError::Retryable(message)
+        FetchError::retryable(message)
     } else {
-        FetchError::Fatal(message)
+        FetchError::fatal(message)
     };
     Err(if bad_partial {
         Failure::BadPartial(err)
@@ -168,7 +167,7 @@ async fn attempt(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix(&format!("bytes {offset}-")))
                 .ok_or_else(|| {
-                    Failure::BadPartial(FetchError::Retryable(format!(
+                    Failure::BadPartial(FetchError::retryable(format!(
                         "{source}: the server answered with another range than the one asked for"
                     )))
                 })?;
@@ -182,7 +181,7 @@ async fn attempt(
     };
 
     let write_error = |e: std::io::Error| {
-        Failure::Other(FetchError::Retryable(format!(
+        Failure::Other(FetchError::retryable(format!(
             "writing {}: {e}",
             partial.display()
         )))
@@ -212,7 +211,7 @@ async fn attempt(
             .map_err(write_error)?
             .len();
         if got != total {
-            return Err(Failure::Other(FetchError::Retryable(format!(
+            return Err(Failure::Other(FetchError::retryable(format!(
                 "{source}: received {got} of {total} bytes"
             ))));
         }
@@ -220,7 +219,7 @@ async fn attempt(
     if let Some(expected) = &spec.sha256 {
         let actual = sha256_of(partial).await.map_err(write_error)?;
         if !actual.eq_ignore_ascii_case(expected) {
-            return Err(Failure::BadPartial(FetchError::Fatal(format!(
+            return Err(Failure::BadPartial(FetchError::fatal(format!(
                 "{source}: Checksum verification failed: expected {expected}, got {actual}"
             ))));
         }
@@ -238,7 +237,7 @@ async fn get(
     source: &str,
     offset: u64,
 ) -> Result<Response, Failure> {
-    let fail = |what: &str| Failure::Other(FetchError::Fatal(format!("{source}: {what}")));
+    let fail = |what: &str| Failure::Other(FetchError::fatal(format!("{source}: {what}")));
     let mut url = Url::parse(source).map_err(|e| fail(&e.to_string()))?;
     let mut trusted = true;
     for _ in 0..=MAX_REDIRECTS {
@@ -285,9 +284,9 @@ fn status_error(source: &str, status: StatusCode) -> FetchError {
         || status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
     {
-        FetchError::Retryable(message)
+        FetchError::retryable(message)
     } else {
-        FetchError::Fatal(message)
+        FetchError::fatal(message)
     }
 }
 
@@ -300,7 +299,7 @@ fn transport_error(source: &str, error: reqwest::Error) -> FetchError {
         message = format!("{message}: {inner}");
         cause = inner.source();
     }
-    FetchError::Retryable(message)
+    FetchError::retryable(message)
 }
 
 async fn sha256_of(path: &Path) -> std::io::Result<String> {
