@@ -1,9 +1,12 @@
 # Runs the tasks in mise.toml. Require the `gate` job in branch protection.
 name: ci
+# Manual only while the repository is private and has no Actions credits.
+# To run it on every PR and push to main again, replace `workflow_dispatch:` with:
+#   pull_request:
+#   push:
+#     branches: [main]
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 jobs:
   gate:
     runs-on: ubuntu-latest
