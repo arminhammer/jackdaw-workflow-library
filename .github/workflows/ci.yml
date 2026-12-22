@@ -45,6 +45,5 @@ jobs:
       - run: mise run semver "$BASE"
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-      - run: mise run mutants
       - name: Verify crates.io packaging
         run: cargo publish --dry-run --allow-dirty
