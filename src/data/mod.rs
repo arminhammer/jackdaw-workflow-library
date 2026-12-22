@@ -12,7 +12,7 @@ pub mod obs;
 pub mod sql;
 
 pub use sql::{
-    DataError, QueryJson, QueryJsonInput, QueryJsonTask, RunSqlPipeline, RunSqlStep,
-    RunSqlStepTask, SqlOutcome, SqlSource, SqlStep, SqlValue, query_json, register, render_sql,
-    run_sql_step,
+    FieldError, QueryJson, QueryJsonError, QueryJsonInput, QueryJsonTask, RenderError,
+    RunSqlPipeline, RunSqlStep, RunSqlStepTask, SqlOutcome, SqlSource, SqlStep, SqlValue,
+    StepError, query_json, register, render_sql, run_sql_step,
 };

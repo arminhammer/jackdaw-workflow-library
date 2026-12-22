@@ -1,0 +1,81 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+
+# The quality gate. `mise run check` must pass before work is done; CI runs the same tasks.
+# `mise install` fetches the tools. Rust itself comes from rustup, with the
+# `clippy`, `rustfmt` and `llvm-tools-preview` components.
+# Merge into an existing mise.toml rather than replacing it.
+
+[env]
+# Prebuilt libduckdb, used by every build without `duckdb-bundled`.
+DUCKDB_LIB_DIR = "{{env.HOME}}/.cache/duckdb-libs/v2.0.0/linux-amd64"
+DUCKDB_INCLUDE_DIR = "{{env.HOME}}/.cache/duckdb-libs/v2.0.0/linux-amd64"
+LD_LIBRARY_PATH = "{{env.HOME}}/.cache/duckdb-libs/v2.0.0/linux-amd64"
+
+[tools]
+cargo-binstall = "1.30.0" # lets `cargo:` tools download a binary instead of compiling
+"aqua:taiki-e/cargo-llvm-cov" = "0.9.4"
+cargo-audit = "0.23.0"
+cargo-deny = "0.22.3"
+"cargo:cargo-hack" = "0.6.48"
+"cargo:cargo-mutants" = "27.1.0"
+"cargo:cargo-semver-checks" = "0.52.0"
+
+[tasks.check]
+description = "The whole quality gate, in order"
+run = [
+    { task = "fmt" },
+    { task = "lint" },
+    { task = "hack" },
+    { task = "test" },
+    { task = "doc" },
+    { task = "coverage" },
+    { task = "deny" },
+    { task = "audit" },
+    { task = "semver" },
+]
+
+[tasks.fmt]
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+run = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+
+[tasks.hack]
+description = "Clippy on every feature combination"
+# No --locked: --no-dev-deps rewrites the manifests while it runs.
+run = "cargo hack --feature-powerset --no-dev-deps clippy --workspace -- -D warnings"
+
+# Test, coverage and mutants run every scenario that is not tagged @todo.
+[tasks.test]
+env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
+run = "cargo test --workspace --all-features --locked"
+
+[tasks.doc]
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --workspace --all-features --no-deps --locked"
+
+[tasks.coverage]
+description = "Every test target counts towards coverage; doc tests do not"
+env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
+run = "cargo llvm-cov --workspace --all-features --locked --fail-under-lines 90 --fail-under-functions 85"
+
+[tasks.deny]
+run = "cargo deny --all-features check"
+
+[tasks.audit]
+run = "cargo audit --deny warnings"
+
+[tasks.semver]
+description = "Check the public API against a base revision"
+usage = 'arg "[base]" default="origin/main"'
+# Skipped only when the workspace has no library, which semver-checks rejects.
+run = '''
+if cargo metadata --no-deps --format-version 1 | grep -qE '"kind":\["(r?lib)"\]'; then
+    cargo semver-checks --workspace --all-features --baseline-rev "$usage_base"
+fi
+'''
+
+[tasks.mutants]
+description = "Any test may catch a mutant"
+env = { BDD_SLOW = "1", BDD_NETWORK = "1" }
+run = "cargo mutants --workspace --all-features"

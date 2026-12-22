@@ -13,12 +13,14 @@ use rmcp::{RoleClient, ServiceExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
+use tokio::time::error::Elapsed;
 
 use super::error::SolidcraftError;
 
 /// How `solidcraft-cli` treats command parameters it does not know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ParamCheck {
     /// Ignore them. A misspelt parameter then silently does nothing.
     Off,
@@ -45,6 +47,7 @@ impl ParamCheck {
 /// `<binary> <launch_args> mcp --headless --require-allow-path --allow-path <run folder> --param-check <mode>`,
 /// with the run folder as its working directory. Nothing in a request can widen that file access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SolidcraftServer {
     /// Path of `solidcraft-cli` (see `scripts/install-solidcraft.sh`).
     pub binary: PathBuf,
@@ -133,10 +136,7 @@ impl Session {
             .ok_or_else(|| SolidcraftError::invalid("timeout_s is too large"))?;
         let client = tokio::time::timeout_at(deadline, ().serve(transport))
             .await
-            .map_err(|_| SolidcraftError::Timeout {
-                operation: "initialize".to_owned(),
-                timeout_s: server.timeout_s,
-            })?
+            .map_err(timed_out("initialize", server.timeout_s))?
             .map_err(|e| SolidcraftError::Connection {
                 operation: "initialize".to_owned(),
                 message: e.to_string(),
@@ -171,10 +171,7 @@ impl Session {
     ) -> Result<T, SolidcraftError> {
         tokio::time::timeout_at(self.deadline, request)
             .await
-            .map_err(|_| SolidcraftError::Timeout {
-                operation: operation.to_owned(),
-                timeout_s: self.timeout_s,
-            })?
+            .map_err(timed_out(operation, self.timeout_s))?
             .map_err(|e| {
                 if let ServiceError::McpError(data) = e {
                     SolidcraftError::Protocol {
@@ -216,7 +213,16 @@ impl Session {
     /// Stops the server.
     pub(crate) async fn close(self) {
         // The outcome of the work is already decided; a failing shutdown does not change it.
-        let _ = self.client.cancel().await;
+        drop(self.client.cancel().await);
+    }
+}
+
+/// The error of `operation` not finishing within `timeout_s`.
+fn timed_out(operation: &str, timeout_s: u64) -> impl FnOnce(Elapsed) -> SolidcraftError {
+    let operation = operation.to_owned();
+    move |_| SolidcraftError::Timeout {
+        operation,
+        timeout_s,
     }
 }
 

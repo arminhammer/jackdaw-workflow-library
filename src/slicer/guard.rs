@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// How strictly a file was checked, chosen from the printer it was sliced for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum GuardLevel {
     /// Bambu Lab A1 mini: full start sequence, AMS load block, layer notifications and end.
     BambuA1Mini,

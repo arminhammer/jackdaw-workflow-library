@@ -1,10 +1,4 @@
 //! BDD step definitions for `solidcraft` workflows.
-#![allow(
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value,
-    clippy::wildcard_enum_match_arm
-)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -25,7 +19,7 @@ const BRACKET: &str = include_str!("../fixtures/l_bracket.json");
 
 /// The result of the last successful workflow of each kind, and the last failure.
 #[derive(Debug, Default)]
-pub struct SolidcraftState {
+pub(crate) struct SolidcraftState {
     server: Option<SolidcraftServer>,
     script: Option<ScriptSource>,
     model: Option<PathBuf>,
@@ -256,10 +250,7 @@ async fn when_build_options(world: &mut LibraryWorld, format: String, level: Str
 
 #[when("I run the ListCadTools workflow")]
 async fn when_list(world: &mut LibraryWorld) {
-    let spec = ListToolsSpec {
-        server: server(world),
-        run_dir: run_dir(world),
-    };
+    let spec = ListToolsSpec::new(server(world), run_dir(world));
     execute!(world, ListToolsTask, ListCadTools, spec, tools);
 }
 
@@ -269,14 +260,8 @@ async fn export(
     name: String,
     level: Option<MeshQuality>,
 ) {
-    let spec = ExportSpec {
-        server: server(world),
-        run_dir: run_dir(world),
-        model,
-        name,
-        formats: ExportFormat::ALL.to_vec(),
-        quality: level,
-    };
+    let mut spec = ExportSpec::new(server(world), run_dir(world), model, name);
+    spec.quality = level;
     execute!(world, ExportModelTask, ExportModel, spec, exports);
 }
 
@@ -299,11 +284,7 @@ async fn when_export_built(world: &mut LibraryWorld, name: String, level: String
 }
 
 async fn measure(world: &mut LibraryWorld, model: PathBuf) {
-    let spec = MeasureSpec {
-        server: server(world),
-        run_dir: run_dir(world),
-        model,
-    };
+    let spec = MeasureSpec::new(server(world), run_dir(world), model);
     execute!(world, MeasureModelTask, MeasureModel, spec, measurement);
 }
 
@@ -319,13 +300,7 @@ async fn when_measure_export(world: &mut LibraryWorld, file: String) {
 }
 
 async fn render(world: &mut LibraryWorld, model: PathBuf, name: String, size: Option<(u32, u32)>) {
-    let mut spec = RenderSpec {
-        server: server(world),
-        run_dir: run_dir(world),
-        model,
-        name,
-        preview: solidcraft::PreviewSettings::default(),
-    };
+    let mut spec = RenderSpec::new(server(world), run_dir(world), model, name);
     if let Some((width, height)) = size {
         spec.preview.width = width;
         spec.preview.height = height;
@@ -472,7 +447,7 @@ fn then_quality(world: &mut LibraryWorld, level: String) {
     assert_eq!(export["arguments"]["params"]["quality"], json!(level));
 }
 
-fn failure(world: &LibraryWorld) -> &(SolidcraftError, String) {
+const fn failure(world: &LibraryWorld) -> &(SolidcraftError, String) {
     world.solidcraft.failure.as_ref().expect("a failure")
 }
 

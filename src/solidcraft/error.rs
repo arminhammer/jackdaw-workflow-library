@@ -114,7 +114,7 @@ impl SolidcraftError {
 
     /// A stable identifier of the variant, equal to the JSON `code`.
     #[must_use]
-    pub fn code(&self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput { .. } => "invalid_input",
             Self::Start { .. } => "start",
@@ -131,7 +131,7 @@ impl SolidcraftError {
 
     /// Whether running the same request again may succeed.
     #[must_use]
-    pub fn is_retryable(&self) -> bool {
+    pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Timeout { .. } | Self::Connection { .. } | Self::Io { .. } => true,
             Self::InvalidInput { .. }
@@ -144,7 +144,7 @@ impl SolidcraftError {
         }
     }
 
-    fn fault_kind(&self) -> &'static str {
+    const fn fault_kind(&self) -> &'static str {
         match self {
             Self::InvalidInput { .. } | Self::EmptyDesign => error_types::VALIDATION,
             Self::Start { .. } => error_types::CONFIGURATION,

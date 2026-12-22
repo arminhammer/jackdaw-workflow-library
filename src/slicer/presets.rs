@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 /// Kinds of preset, which are also the sub-directory names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// Printer preset.
     Machine,
@@ -78,13 +79,13 @@ fn find_file(dir: &Path, file: &str, depth: usize) -> Option<PathBuf> {
     children.sort();
     children
         .iter()
-        .find_map(|child| find_file(child, file, depth + 1))
+        .find_map(|child| find_file(child, file, depth.saturating_add(1)))
 }
 
 impl Presets {
     /// Presets found under `roots`.
     #[must_use]
-    pub fn new(roots: Vec<PathBuf>) -> Self {
+    pub const fn new(roots: Vec<PathBuf>) -> Self {
         Self { roots }
     }
 

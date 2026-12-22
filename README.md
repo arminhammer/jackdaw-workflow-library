@@ -48,7 +48,6 @@ Register the library's tasks and workflows on your Jackdaw `EngineBuilder`, then
 use jackdaw::prelude::*;
 use jackdaw_workflow_library::data::{RunSqlStep, SqlSource, SqlStep};
 use jackdaw_workflow_library::fetch::{FetchFile, FetchSpec};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[workflow(namespace = "example", name = "ingest", version = "1.0.0")]
@@ -64,18 +63,9 @@ impl IngestWorkflow {
         let fetched = ctx.run(FetchFile::run, &spec).await?;
 
         // 2. Transform it idempotently with DuckDB
-        let step = SqlStep {
-            dir,
-            name: "summarize".into(),
-            sql: SqlSource::Inline(
-                "COPY (SELECT count(*) AS n FROM read_parquet('raw.parquet')) TO 'summary.parquet' (FORMAT parquet)".into(),
-            ),
-            vars: BTreeMap::new(),
-            env: BTreeMap::new(),
-            outputs: vec!["summary.parquet".into()],
-            memory: None,
-            temp: None,
-        };
+        let sql = "COPY (SELECT count(*) AS n FROM read_parquet('raw.parquet')) TO 'summary.parquet'";
+        let step = SqlStep::new(dir, "summarize", SqlSource::Inline(sql.into()))
+            .with_outputs(["summary.parquet"]);
         ctx.run(RunSqlStep::run, &step).await?;
         Ok(fetched.bytes)
     }
@@ -100,18 +90,19 @@ server.args = vec![
     "--profiles".into(),
     "/opt/OrcaSlicer/resources/profiles/BBL".into(),
 ];
-let spec = SliceSpec {
+let mut spec = SliceSpec::new(
     server,
-    model: "part.stl".into(),
-    output: "out/part.gcode.3mf".into(),
-    machine: "Bambu Lab A1 mini 0.4 nozzle".into(),
-    process: "0.20mm Standard @BBL A1M".into(),
-    filament: "Bambu PLA Basic @BBL A1M".into(),
-    ams_slot: 1,
-    filament_type: Some("PLA".into()),
-    bed_type: None, // A1 mini: "Textured PEI Plate"
-    timeout_s: 600,
-};
+    "part.stl",
+    "out/part.gcode.3mf",
+    (
+        "Bambu Lab A1 mini 0.4 nozzle",
+        "0.20mm Standard @BBL A1M",
+        "Bambu PLA Basic @BBL A1M",
+    ),
+    1,
+);
+spec.filament_type = Some("PLA".into());
+// A1 mini: spec.bed_type = Some("Textured PEI Plate".into());
 let sliced = ctx.run(SliceModel::run, &spec).await?;
 println!("{} s, {} g", sliced.estimate.print_time_s, sliced.estimate.filament_g);
 # Ok(())
@@ -218,30 +209,31 @@ Each workflow starts its own server (the design lives in the server process); `S
 
 By default (`duckdb` feature), `duckdb-rs` links a prebuilt `libduckdb` v2.0.0 (`DUCKDB_LIB_DIR` / `DUCKDB_INCLUDE_DIR`) for fast incremental builds and CI. Enable `duckdb-bundled` in release builds when you want DuckDB compiled statically into the binary.
 
+## Errors
+
+Every error is a struct with a `backtrace()`, its cause under `Error::source`, and `is_*` predicates where a caller
+can act on the difference (for example `FetchError::is_retryable` or `ScriptError::is_cancelled`).
+
 ## Development & Testing
 
-```bash
-# Format & Clippy (pedantic + panic-free)
-cargo fmt --all -- --check
-cargo clippy --all-targets --features full -- -D warnings
+Tool versions and tasks live in `mise.toml`. Run `mise install` once, add the `llvm-tools-preview` component with
+`rustup`, and put the prebuilt `libduckdb` v2.0.0 in `~/.cache/duckdb-libs/v2.0.0/linux-amd64`.
 
-# Run BDD scenarios, unit tests, and doc tests
-cargo test --features full --lib
-cargo test --features full --doc
-cargo test --features full --test bdd
+```bash
+mise run check   # the whole quality gate; CI runs the same tasks
+mise run test    # tests only
 
 # Opt-in: check a real A1 mini file, or slice with a real OrcaSlicer
-JWL_SLICED_FILE=part.gcode.3mf cargo test --features full --test bdd
+JWL_SLICED_FILE=part.gcode.3mf mise run test
 JWL_ORCA=1 ORCA_SLICER=orca-slicer ORCA_PROFILES=/path/to/profiles/BBL JWL_ORCA_MODEL=/path/to/part.stl \
-  cargo test --features full --test bdd
+  mise run test
 
 # Opt-in: run the real solidcraft-cli (install it with scripts/install-solidcraft.sh)
 JWL_SOLIDCRAFT=1 SOLIDCRAFT_CLI=$PWD/tools/solidcraft/solidcraft-0.48.1-linux-x86_64/bin/solidcraft-cli \
-  cargo test --features full --test bdd
-
-# Verify docs.rs build
-RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+  mise run test
 ```
+
+Behavior is specified in `tests/features/*.feature`; add the scenario first and watch it fail.
 
 ## License
 

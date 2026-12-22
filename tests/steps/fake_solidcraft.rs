@@ -235,7 +235,7 @@ async fn serve(mode: String, log: PathBuf, flags: &[String]) {
 }
 
 /// Runs as the fake if the arguments ask for it. Returns `false` for a normal test run.
-pub async fn run_if_requested() -> bool {
+pub(crate) async fn run_if_requested() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [kind, mode, log, flags @ ..] if kind == "--fake-solidcraft" => {

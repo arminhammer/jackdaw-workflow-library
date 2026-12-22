@@ -7,38 +7,101 @@ use gosh_dl::protocol::ExpectedChecksum;
 use gosh_dl::{DownloadEngine, DownloadEvent, DownloadOptions, EngineConfig};
 use jackdaw::prelude::*;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use super::headers;
+use crate::error::{canonical_error, discard, with_cause};
 
-/// Errors returned by [`fetch_file`] and [`FetchFile`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum FetchError {
-    /// The caller provided an invalid [`FetchSpec`] (for example, no source URIs).
-    #[error("invalid fetch specification: {0}")]
-    InvalidInput(String),
-    /// A network or transient I/O error occurred; retrying may succeed.
-    #[error("retryable fetch error: {0}")]
+#[derive(Debug)]
+pub(crate) enum ErrorKind {
+    Invalid(String),
     Retryable(String),
-    /// A permanent error occurred (such as a checksum mismatch or missing local file).
-    #[error("fetch failed: {0}")]
     Fatal(String),
 }
 
+impl std::fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(what) => write!(f, "invalid fetch specification: {what}"),
+            Self::Retryable(what) => write!(f, "retryable fetch error: {what}"),
+            Self::Fatal(what) => write!(f, "fetch failed: {what}"),
+        }
+    }
+}
+
+canonical_error!(
+    /// The error returned by [`fetch_file`] and [`FetchFile`].
+    FetchError,
+    ErrorKind
+);
+with_cause!(FetchError, ErrorKind);
+
 impl FetchError {
+    /// The [`FetchSpec`] itself is wrong, so no retry can succeed.
+    #[must_use]
+    pub const fn is_invalid_input(&self) -> bool {
+        matches!(self.kind, ErrorKind::Invalid(_))
+    }
+
+    /// A transient network or I/O failure: retrying may succeed.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self.kind, ErrorKind::Retryable(_))
+    }
+
     /// Converts this error into a [`TaskError`], preserving retryability.
     #[must_use]
     pub fn into_task_error(self) -> TaskError {
-        match self {
-            Self::Retryable(msg) => TaskError::retryable(msg),
-            Self::InvalidInput(msg) | Self::Fatal(msg) => TaskError::non_retryable(msg),
+        if self.is_retryable() {
+            TaskError::retryable(self)
+        } else {
+            TaskError::non_retryable(self)
         }
+    }
+}
+
+impl FetchError {
+    pub(super) fn invalid(what: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Invalid(what.into()))
+    }
+
+    pub(super) fn retryable(what: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Retryable(what.into()))
+    }
+
+    pub(super) fn fatal(what: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Fatal(what.into()))
+    }
+
+    pub(super) fn retryable_because(
+        what: impl Into<String>,
+        cause: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::caused_by(ErrorKind::Retryable(what.into()), cause)
+    }
+
+    /// The description, without the kind's prefix.
+    pub(super) fn what(&self) -> &str {
+        match &self.kind {
+            ErrorKind::Invalid(what) | ErrorKind::Retryable(what) | ErrorKind::Fatal(what) => what,
+        }
+    }
+}
+
+/// Wraps an I/O failure on `path` as a retryable error.
+fn retry_io(action: &str, path: &Path) -> impl FnOnce(std::io::Error) -> FetchError {
+    let what = format!("{action} {}", path.display());
+    |e| FetchError::caused_by(ErrorKind::Retryable(what), e)
+}
+
+impl From<gosh_dl::EngineError> for FetchError {
+    fn from(e: gosh_dl::EngineError) -> Self {
+        Self::caused_by(ErrorKind::Retryable("download engine".into()), e)
     }
 }
 
 /// Specification for fetching a single file from one or more sources.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct FetchSpec {
     /// Source URIs: `http(s)://` URLs (primary first, additional entries used as fallback/striped
     /// mirrors), or a single `file://` URI or local filesystem path.
@@ -76,6 +139,7 @@ pub struct FetchSpec {
 /// Only the variable's name is part of a [`FetchSpec`], so the value never reaches workflow
 /// inputs or journals.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct EnvHeader {
     /// Header name, such as `api_key`.
     pub name: String,
@@ -130,6 +194,7 @@ impl FetchSpec {
 
 /// Result of a completed [`FetchFile`] operation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Fetched {
     /// Source URIs configured for the fetch.
     pub sources: Vec<String>,
@@ -162,16 +227,13 @@ pub(super) fn part_path(dest: &Path) -> PathBuf {
 
 async fn copy_local(src: &Path, dest: &Path) -> Result<u64, FetchError> {
     let part = part_path(dest);
-    let bytes = tokio::fs::copy(src, &part)
-        .await
-        .map_err(|e| FetchError::Fatal(format!("copying {}: {e}", src.display())))?;
+    let bytes = tokio::fs::copy(src, &part).await.map_err(|e| {
+        let what = format!("copying {}", src.display());
+        FetchError::caused_by(ErrorKind::Fatal(what), e)
+    })?;
     if let Err(e) = tokio::fs::rename(&part, dest).await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(FetchError::Retryable(format!(
-            "moving {} into {}: {e}",
-            part.display(),
-            dest.display()
-        )));
+        discard(&part);
+        return Err(retry_io("moving into place", dest)(e));
     }
     Ok(bytes)
 }
@@ -190,9 +252,9 @@ impl Failure {
         let bad_partial = error.contains("Checksum verification failed")
             || error.contains("416 Range Not Satisfiable");
         let err = if retryable {
-            FetchError::Retryable(error)
+            FetchError::retryable(error)
         } else {
-            FetchError::Fatal(error)
+            FetchError::fatal(error)
         };
         if bad_partial {
             Self::BadPartial(err)
@@ -207,17 +269,15 @@ async fn download_http(
     primary: &str,
     mirrors: &[String],
 ) -> Result<u64, FetchError> {
-    let parent = spec
-        .dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    // Joining gives a bare file name the parent "." and leaves absolute paths alone.
+    let dest = Path::new(".").join(&spec.dest);
+    let parent = dest.parent().unwrap_or(&dest);
     let file_name = spec
         .dest
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| {
-            FetchError::InvalidInput(format!(
+            FetchError::invalid(format!(
                 "destination has no file name: {}",
                 spec.dest.display()
             ))
@@ -266,11 +326,10 @@ async fn download_http(
 
     tokio::fs::rename(&part, &spec.dest)
         .await
-        .map_err(|e| FetchError::Retryable(format!("moving {} into place: {e}", part.display())))?;
-
+        .map_err(retry_io("moving into place", &spec.dest))?;
     let meta = tokio::fs::metadata(&spec.dest)
         .await
-        .map_err(|e| FetchError::Retryable(format!("stat {}: {e}", spec.dest.display())))?;
+        .map_err(retry_io("reading", &spec.dest))?;
     Ok(meta.len())
 }
 
@@ -278,10 +337,7 @@ pub(super) async fn remove_if_there(path: &Path) -> Result<(), FetchError> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(FetchError::Retryable(format!(
-            "removing {}: {e}",
-            path.display()
-        ))),
+        Err(e) => Err(retry_io("removing", path)(e)),
     }
 }
 
@@ -293,6 +349,7 @@ async fn transfer(
     parent: &Path,
     part_name: &str,
 ) -> Result<(), Failure> {
+    let timeout = timeout_of(spec).map_err(Failure::Other)?;
     let mut cfg = EngineConfig {
         download_dir: parent.to_path_buf(),
         ..Default::default()
@@ -308,14 +365,12 @@ async fn transfer(
         cfg.user_agent.clone_from(ua);
     }
 
-    let engine = DownloadEngine::new(cfg).await.map_err(|e| {
-        Failure::Other(FetchError::Fatal(format!(
-            "initializing download engine: {e}"
-        )))
-    })?;
+    let engine = DownloadEngine::new(cfg)
+        .await
+        .map_err(|e| Failure::Other(e.into()))?;
     let mut events = engine.subscribe();
 
-    let mut opts = DownloadOptions::new().save_dir(parent).filename(part_name);
+    let mut opts = DownloadOptions::new().filename(part_name);
     opts.mirrors = mirrors.to_vec();
     opts.user_agent.clone_from(&spec.user_agent);
     opts.max_connections = spec.max_connections;
@@ -323,42 +378,45 @@ async fn transfer(
         opts.checksum = Some(ExpectedChecksum::sha256(hash));
     }
 
-    let id = engine.add_http(primary, opts).await.map_err(|e| {
-        Failure::Other(FetchError::Retryable(format!(
-            "starting download {primary}: {e}"
-        )))
-    })?;
+    // The engine is private to this call, so every event is about this download.
+    engine
+        .add_http(primary, opts)
+        .await
+        .map_err(|e| Failure::Other(e.into()))?;
 
-    let timeout = Duration::from_secs_f64(spec.timeout_s.max(1.0));
     let wait_res = tokio::time::timeout(timeout, async {
         loop {
-            match events.recv().await {
-                Ok(DownloadEvent::Completed { id: ev_id }) if ev_id == id => return Ok(()),
-                Ok(DownloadEvent::Failed {
-                    id: ev_id,
-                    error,
-                    retryable,
-                }) if ev_id == id => {
-                    return Err(Failure::from_event(error, retryable));
-                }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Err(Failure::Other(FetchError::Retryable(
-                        "download event stream closed unexpectedly".into(),
-                    )));
-                }
+            // A lagged receiver only missed progress events, so errors are not matched.
+            let event = events.recv().await;
+            if matches!(event, Ok(DownloadEvent::Completed { .. })) {
+                return Ok(());
+            }
+            if let Ok(DownloadEvent::Failed {
+                error, retryable, ..
+            }) = event
+            {
+                return Err(Failure::from_event(error, retryable));
             }
         }
     })
     .await;
 
-    let _ = engine.shutdown().await;
+    // The download's own outcome matters more than a failure to shut down.
+    drop(engine.shutdown().await);
 
-    wait_res.unwrap_or_else(|_| {
-        Err(Failure::Other(FetchError::Retryable(format!(
-            "download timed out after {:.1}s: {primary}",
-            spec.timeout_s
-        ))))
+    wait_res.unwrap_or_else(|elapsed| {
+        let what = format!("download timed out after {:.1}s: {primary}", spec.timeout_s);
+        Err(Failure::Other(FetchError::retryable_because(what, elapsed)))
+    })
+}
+
+/// The time a transfer may take: at least a second.
+pub(super) fn timeout_of(spec: &FetchSpec) -> Result<Duration, FetchError> {
+    Duration::try_from_secs_f64(spec.timeout_s.max(1.0)).map_err(|e| {
+        FetchError::caused_by(
+            ErrorKind::Invalid(format!("timeout_s {}", spec.timeout_s)),
+            e,
+        )
     })
 }
 
@@ -367,14 +425,13 @@ async fn transfer(
 ///
 /// # Errors
 ///
-/// Returns [`FetchError::InvalidInput`] if `spec.sources` is empty or `spec.dest` has no file
-/// name, [`FetchError::Retryable`] for transient transfer/I/O failures, and [`FetchError::Fatal`]
-/// for checksum mismatches or missing local files.
+/// [`FetchError::is_invalid_input`] for an empty `spec.sources`, an unusable destination or
+/// timeout; [`FetchError::is_retryable`] for transient transfer or I/O failures; otherwise the
+/// failure is permanent (a checksum mismatch or a missing local file).
 pub async fn fetch_file(spec: &FetchSpec) -> Result<Fetched, FetchError> {
     let Some(primary) = spec.sources.first() else {
-        return Err(FetchError::InvalidInput(
-            "at least one source URI is required".into(),
-        ));
+        let what = "at least one source URI is required".into();
+        return Err(FetchError::new(ErrorKind::Invalid(what)));
     };
 
     if !spec.overwrite
@@ -394,7 +451,7 @@ pub async fn fetch_file(spec: &FetchSpec) -> Result<Fetched, FetchError> {
     if let Some(parent) = spec.dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| FetchError::Retryable(format!("creating {}: {e}", parent.display())))?;
+            .map_err(retry_io("creating", parent))?;
     }
 
     let bytes = if let Some(src) = local_path(primary) {
@@ -413,27 +470,46 @@ pub async fn fetch_file(spec: &FetchSpec) -> Result<Fetched, FetchError> {
     })
 }
 
-/// Jackdaw task that executes [`fetch_file`].
-///
-/// # Errors
-///
-/// Returns a [`TaskError`] (retryable or non-retryable) if fetching fails.
-#[task(name = "jwl.fetch_file")]
-pub async fn fetch_file_task(spec: FetchSpec) -> Result<Fetched, TaskError> {
-    fetch_file(&spec).await.map_err(FetchError::into_task_error)
+pub use tasks::{FetchFileTask, fetch_file_task};
+
+mod tasks {
+    #![expect(
+        clippy::exhaustive_structs,
+        reason = "the #[task] macro generates an exhaustive unit struct"
+    )]
+    use super::{FetchError, FetchSpec, Fetched, fetch_file};
+    use jackdaw::prelude::*;
+
+    /// Jackdaw task that executes [`fetch_file`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TaskError`] (retryable or non-retryable) if fetching fails.
+    #[task(name = "jwl.fetch_file")]
+    pub async fn fetch_file_task(spec: FetchSpec) -> Result<Fetched, TaskError> {
+        fetch_file(&spec).await.map_err(FetchError::into_task_error)
+    }
 }
 
 /// Durable Jackdaw workflow for fetching a single file from one or more sources.
 #[workflow(namespace = "jwl", name = "fetch-file", version = "1.0.0")]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct FetchFile;
 
 /// Durable Jackdaw workflow that fetches a batch of files by composing [`FetchFile`] child
 /// workflows.
 #[workflow(namespace = "jwl", name = "fetch-batch", version = "1.0.0")]
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct FetchBatch;
 
 mod workflow_impls {
-    #![allow(missing_docs)]
+    #![expect(missing_docs, reason = "workflow macros generate undocumented items")]
+    #![expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the #[workflow_methods] macro fixes the `run` signature"
+    )]
     use super::{FetchBatch, FetchFile, FetchFileTask, FetchSpec, Fetched};
     use jackdaw::prelude::*;
 
@@ -474,4 +550,15 @@ pub fn register(builder: EngineBuilder) -> EngineBuilder {
         .task(FetchFileTask)
         .workflow::<FetchFile>()
         .workflow::<FetchBatch>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FetchSpec;
+
+    #[test]
+    fn spec_without_a_timeout_should_default_to_five_minutes() {
+        let spec: FetchSpec = serde_json::from_str(r#"{"sources":[],"dest":"x"}"#).expect("spec");
+        assert_eq!(spec.timeout_s.to_bits(), 300.0_f64.to_bits());
+    }
 }

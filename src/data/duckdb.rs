@@ -3,53 +3,224 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use duckdb;
 pub use duckdb::arrow;
 use duckdb::{Connection, InterruptHandle};
 
-/// Errors returned by DuckDB operations in this module.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum DuckError {
-    /// Opening or configuring the connection failed.
-    #[error("cannot open DuckDB: {0}")]
-    Open(String),
-    /// Installing or loading a DuckDB extension failed.
-    #[error(
-        "DuckDB extension {name} could not be installed or loaded: {message} (INSTALL needs the network once; extensions are cached in {cache})"
-    )]
-    Extension {
-        /// Extension name.
-        name: String,
-        /// Underlying DuckDB error message.
-        message: String,
-        /// Extension cache directory path.
-        cache: String,
-    },
-    /// A SQL statement failed.
-    #[error("{message}\n  in statement: {statement}")]
-    Sql {
-        /// Truncated SQL statement that failed.
-        statement: String,
-        /// Underlying DuckDB error message.
-        message: String,
-    },
-    /// A parameter name was not a valid SQL identifier.
-    #[error("bad parameter name {0:?}: letters, digits and underscores only")]
-    BadParam(String),
-    /// The execution was interrupted or cancelled.
-    #[error("DuckDB was interrupted")]
-    Cancelled,
-    /// A filesystem or I/O error occurred.
-    #[error("{0}")]
-    Io(String),
+use crate::error::{canonical_error, discard, with_cause};
+
+#[derive(Debug)]
+pub(crate) enum ConnectKind {
+    Open,
+    Configure(&'static str),
+    Extension { name: &'static str, cache: String },
+    Io(PathBuf),
 }
 
-/// Convenience `Result` alias for [`DuckError`].
-pub type DuckResult<T> = Result<T, DuckError>;
+impl std::fmt::Display for ConnectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open => f.write_str("cannot open DuckDB"),
+            Self::Configure(what) => write!(f, "cannot configure DuckDB ({what})"),
+            Self::Extension { name, cache } => write!(
+                f,
+                "DuckDB extension {name} could not be installed or loaded (INSTALL needs the \
+                 network once; extensions are cached in {cache})"
+            ),
+            Self::Io(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+canonical_error!(
+    /// Opening or configuring a connection failed.
+    ConnectError,
+    ConnectKind
+);
+with_cause!(ConnectError, ConnectKind);
+
+impl ConnectError {
+    /// An extension could not be installed or loaded.
+    #[must_use]
+    pub const fn is_extension(&self) -> bool {
+        matches!(self.kind, ConnectKind::Extension { .. })
+    }
+}
+
+fn open_err(e: duckdb::Error) -> ConnectError {
+    ConnectError::caused_by(ConnectKind::Open, e)
+}
+
+#[derive(Debug)]
+pub(crate) enum ScriptKind {
+    Statement(String),
+    Cancelled,
+    BadParam(String),
+    Read(PathBuf),
+}
+
+impl std::fmt::Display for ScriptKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Statement(statement) => write!(f, "statement failed: {statement}"),
+            Self::Cancelled => f.write_str("DuckDB was interrupted"),
+            Self::BadParam(name) => write!(
+                f,
+                "bad parameter name {name:?}: letters, digits and underscores only"
+            ),
+            Self::Read(path) => write!(f, "cannot read {}", path.display()),
+        }
+    }
+}
+
+canonical_error!(
+    /// Binding parameters or running a SQL script failed.
+    ScriptError,
+    ScriptKind
+);
+with_cause!(ScriptError, ScriptKind);
+
+impl ScriptError {
+    /// The script was interrupted.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.kind, ScriptKind::Cancelled)
+    }
+
+    /// A parameter name is not a valid SQL identifier.
+    #[must_use]
+    pub const fn is_bad_param(&self) -> bool {
+        matches!(self.kind, ScriptKind::BadParam(_))
+    }
+}
+
+/// Wraps an upstream failure that needs no inspection.
+fn script_caused<E: std::error::Error + Send + Sync + 'static>(
+    kind: ScriptKind,
+) -> impl FnOnce(E) -> ScriptError {
+    |e| ScriptError::caused_by(kind, e)
+}
+
+fn interrupted(e: &duckdb::Error) -> bool {
+    e.to_string().contains("INTERRUPT")
+}
+
+fn script_err(statement: &str) -> impl Fn(duckdb::Error) -> ScriptError {
+    move |e| {
+        let kind = if interrupted(&e) {
+            ScriptKind::Cancelled
+        } else {
+            ScriptKind::Statement(shorten(statement))
+        };
+        ScriptError::caused_by(kind, e)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum QueryKind {
+    Statement(String),
+    Cancelled,
+}
+
+impl std::fmt::Display for QueryKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Statement(statement) => write!(f, "query failed: {statement}"),
+            Self::Cancelled => f.write_str("DuckDB was interrupted"),
+        }
+    }
+}
+
+canonical_error!(
+    /// Running a single query failed.
+    QueryError,
+    QueryKind
+);
+with_cause!(QueryError, QueryKind);
+
+impl QueryError {
+    /// The query was interrupted.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.kind, QueryKind::Cancelled)
+    }
+}
+
+fn query_err(sql: &str) -> impl Fn(duckdb::Error) -> QueryError {
+    move |e| {
+        let kind = if interrupted(&e) {
+            QueryKind::Cancelled
+        } else {
+            QueryKind::Statement(shorten(sql))
+        };
+        QueryError::caused_by(kind, e)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CopyKind {
+    Compression(String),
+    Statement(String),
+}
+
+impl std::fmt::Display for CopyKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Compression(name) => write!(f, "bad compression {name:?}"),
+            Self::Statement(statement) => write!(f, "copy failed: {statement}"),
+        }
+    }
+}
+
+canonical_error!(
+    /// Writing a query result to Parquet failed.
+    CopyError,
+    CopyKind
+);
+with_cause!(CopyError, CopyKind);
+
+impl CopyError {
+    /// The compression name was rejected before any SQL ran.
+    #[must_use]
+    pub const fn is_invalid_compression(&self) -> bool {
+        matches!(self.kind, CopyKind::Compression(_))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SessionKind {
+    Directory(PathBuf),
+    Connect,
+    Panicked,
+}
+
+impl std::fmt::Display for SessionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Directory(dir) => write!(f, "cannot enter {}", dir.display()),
+            Self::Connect => f.write_str("cannot start a DuckDB session"),
+            Self::Panicked => f.write_str("the DuckDB thread panicked"),
+        }
+    }
+}
+
+canonical_error!(
+    /// A session could not be run.
+    SessionError,
+    SessionKind
+);
+with_cause!(SessionError, SessionKind);
+
+impl SessionError {
+    /// The session closure panicked.
+    #[must_use]
+    pub const fn is_panic(&self) -> bool {
+        matches!(self.kind, SessionKind::Panicked)
+    }
+}
 
 /// DuckDB extensions commonly used by data workflows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +255,7 @@ impl Extension {
 
 /// Configuration for opening an in-memory DuckDB connection.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct DuckConfig {
     /// Worker thread count (`SET threads`).
     pub threads: Option<usize>,
@@ -131,11 +303,13 @@ static INSTALL: Mutex<()> = Mutex::new(());
 
 /// Records a session start in `dir` (for diagnostics and testing).
 pub fn note_start(dir: &Path) {
-    *STARTS
+    let dir = dir.to_path_buf();
+    STARTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(dir.to_path_buf())
-        .or_insert(0) += 1;
+        .entry(dir)
+        .and_modify(|count| *count = count.saturating_add(1))
+        .or_insert(1);
 }
 
 /// Returns how many times [`note_start`] was called for `dir`.
@@ -149,24 +323,13 @@ pub fn starts_in(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-fn sql_err(statement: &str, e: &duckdb::Error) -> DuckError {
-    let message = e.to_string();
-    if message.contains("INTERRUPT") {
-        DuckError::Cancelled
-    } else {
-        DuckError::Sql {
-            statement: shorten(statement),
-            message,
-        }
-    }
-}
+const STATEMENT_CHARS: usize = 300;
 
 fn shorten(sql: &str) -> String {
-    let one: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > 300 {
-        format!("{}...", one.chars().take(300).collect::<String>())
-    } else {
-        one
+    let one = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match one.char_indices().nth(STATEMENT_CHARS) {
+        Some((end, _)) => format!("{}...", one.get(..end).unwrap_or(&one)),
+        None => one,
     }
 }
 
@@ -176,54 +339,50 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+fn configure(conn: &Connection, what: &'static str, value: &str) -> Result<(), ConnectError> {
+    conn.execute_batch(&format!("SET {what} = {value};"))
+        .map_err(|e| ConnectError::caused_by(ConnectKind::Configure(what), e))
+}
+
 /// Opens an in-memory DuckDB connection configured according to `cfg`.
 ///
 /// # Errors
 ///
-/// Returns [`DuckError::Open`], [`DuckError::Extension`], [`DuckError::Io`], or [`DuckError::Sql`]
-/// if opening or configuring the connection fails.
-pub fn connect(cfg: &DuckConfig) -> DuckResult<Connection> {
+/// Returns [`ConnectError`] if opening or configuring the connection, or loading an extension,
+/// fails.
+pub fn connect(cfg: &DuckConfig) -> Result<Connection, ConnectError> {
     let mut c = duckdb::Config::default();
     if let Some(dir) = &cfg.extension_directory {
         c = c
             .with("extension_directory", dir.display().to_string())
-            .map_err(|e| DuckError::Open(e.to_string()))?;
+            .map_err(open_err)?;
     }
-    let conn =
-        Connection::open_in_memory_with_flags(c).map_err(|e| DuckError::Open(e.to_string()))?;
+    let conn = Connection::open_in_memory_with_flags(c).map_err(open_err)?;
     if let Some(n) = cfg.threads {
-        conn.execute_batch(&format!("SET threads = {n};"))
-            .map_err(|e| sql_err("SET threads", &e))?;
+        configure(&conn, "threads", &n.to_string())?;
     }
     if let Some(m) = &cfg.memory_limit {
-        conn.execute_batch(&format!("SET memory_limit = {};", quote(m)))
-            .map_err(|e| sql_err("SET memory_limit", &e))?;
+        configure(&conn, "memory_limit", &quote(m))?;
     }
     if let Some(t) = &cfg.temp_directory {
-        std::fs::create_dir_all(t).map_err(|e| DuckError::Io(format!("{}: {e}", t.display())))?;
-        conn.execute_batch(&format!(
-            "SET temp_directory = {};",
-            quote(&t.display().to_string())
-        ))
-        .map_err(|e| sql_err("SET temp_directory", &e))?;
+        std::fs::create_dir_all(t)
+            .map_err(|e| ConnectError::caused_by(ConnectKind::Io(t.clone()), e))?;
+        configure(&conn, "temp_directory", &quote(&t.display().to_string()))?;
     }
     if let Some(repo) = &cfg.extension_repository {
-        conn.execute_batch(&format!(
-            "SET custom_extension_repository = {};",
-            quote(repo)
-        ))
-        .map_err(|e| sql_err("SET custom_extension_repository", &e))?;
+        configure(&conn, "custom_extension_repository", &quote(repo))?;
     }
     for ext in &cfg.extensions {
         let _guard = INSTALL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute_batch(&ext.install_sql())
-            .map_err(|e| DuckError::Extension {
-                name: ext.name().into(),
-                message: e.to_string(),
+        conn.execute_batch(&ext.install_sql()).map_err(|e| {
+            let kind = ConnectKind::Extension {
+                name: ext.name(),
                 cache: extension_cache(cfg),
-            })?;
+            };
+            ConnectError::caused_by(kind, e)
+        })?;
     }
     Ok(conn)
 }
@@ -232,14 +391,15 @@ pub fn connect(cfg: &DuckConfig) -> DuckResult<Connection> {
 ///
 /// # Errors
 ///
-/// Returns [`DuckError::Open`] or [`DuckError::Sql`] if querying the version fails.
-pub fn library_version() -> DuckResult<String> {
-    let conn = Connection::open_in_memory().map_err(|e| DuckError::Open(e.to_string()))?;
-    conn.version().map_err(|e| sql_err("version", &e))
+/// Returns [`ConnectError`] if opening a connection or querying the version fails.
+pub fn library_version() -> Result<String, ConnectError> {
+    let conn = connect(&DuckConfig::default())?;
+    conn.version().map_err(open_err)
 }
 
 /// A parameter value bound into a DuckDB session via `SET VARIABLE`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Param {
     /// Text string.
     Text(String),
@@ -290,12 +450,11 @@ fn is_ident(name: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`DuckError::BadParam`] if any key is not a valid identifier, or [`DuckError::Sql`]
-/// if binding fails.
-pub fn bind_params(conn: &Connection, params: &Params) -> DuckResult<()> {
+/// Returns [`ScriptError`] if a key is not a valid identifier or binding fails.
+pub fn bind_params(conn: &Connection, params: &Params) -> Result<(), ScriptError> {
     for (name, value) in params {
         if !is_ident(name) {
-            return Err(DuckError::BadParam(name.clone()));
+            return Err(ScriptError::new(ScriptKind::BadParam(name.clone())));
         }
         let stmt = format!("SET VARIABLE {name} = ?");
         let r = match value {
@@ -304,77 +463,75 @@ pub fn bind_params(conn: &Connection, params: &Params) -> DuckResult<()> {
             Param::Double(v) => conn.execute(&stmt, [v]),
             Param::Bool(v) => conn.execute(&stmt, [v]),
         };
-        r.map_err(|e| sql_err(&stmt, &e))?;
+        r.map_err(script_err(&stmt))?;
     }
     Ok(())
+}
+
+/// The byte length of the token starting `rest`, and whether it is code rather than blank space
+/// or a comment.
+fn token(rest: &str) -> (usize, bool) {
+    // The end of the first `close` after `open` bytes, or of the whole text when unterminated.
+    let through = |open: usize, close: &str| {
+        rest.get(open..)
+            .and_then(|tail| tail.find(close))
+            .map_or(rest.len(), |at| {
+                at.saturating_add(open).saturating_add(close.len())
+            })
+    };
+    if rest.starts_with("--") {
+        (through(2, "\n"), false)
+    } else if rest.starts_with("/*") {
+        (through(2, "*/"), false)
+    } else if rest.starts_with("$$") {
+        (through(2, "$$"), true)
+    } else if rest.starts_with('\'') {
+        // A doubled quote reads as two adjacent strings, which splits the same way.
+        (through(1, "'"), true)
+    } else if rest.starts_with('"') {
+        (through(1, "\""), true)
+    } else {
+        let first = rest.chars().next();
+        (
+            first.map_or(1, char::len_utf8),
+            first.is_some_and(|c| !c.is_whitespace()),
+        )
+    }
 }
 
 /// Splits a SQL script into non-empty statements on `;` outside quotes, comments, and `$$`
 /// blocks.
 #[must_use]
 pub fn split_statements(sql: &str) -> Vec<String> {
-    let b = sql.as_bytes();
-    let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
-    let flush = |from: usize, to: usize, out: &mut Vec<String>| {
-        let piece = sql.get(from..to).unwrap_or_default().trim();
-        let has_code = piece.lines().any(|l| {
-            let l = l.trim();
-            !l.is_empty() && !l.starts_with("--")
-        });
-        if has_code {
-            out.push(piece.to_string());
+    let mut out = Vec::new();
+    let mut statement = String::new();
+    let mut has_code = false;
+    let mut rest = sql;
+    while !rest.is_empty() {
+        let (len, code) = token(rest);
+        // Every turn consumes something, so the loop ends.
+        let (head, tail) = rest.split_at_checked(len.max(1)).unwrap_or((rest, ""));
+        rest = tail;
+        if head == ";" {
+            if has_code {
+                out.push(statement.trim().to_string());
+            }
+            statement.clear();
+            has_code = false;
+        } else {
+            statement.push_str(head);
+            has_code |= code;
         }
-    };
-    while let Some(&byte) = b.get(i) {
-        match byte {
-            b'\'' | b'"' => {
-                let q = byte;
-                i += 1;
-                while let Some(&inner) = b.get(i) {
-                    if inner == q {
-                        if b.get(i + 1) == Some(&q) {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                while b.get(i).is_some_and(|&c| c != b'\n') {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b.get(i) == Some(&b'*') && b.get(i + 1) == Some(&b'/')) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'$' if b.get(i + 1) == Some(&b'$') => {
-                i += 2;
-                while i + 1 < b.len() && !(b.get(i) == Some(&b'$') && b.get(i + 1) == Some(&b'$')) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b';' => {
-                flush(start, i, &mut out);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
     }
-    flush(start, b.len().min(sql.len()), &mut out);
+    if has_code {
+        out.push(statement.trim().to_string());
+    }
     out
 }
 
 /// Output captured from running a SQL script.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct ScriptLog {
     /// Number of statements executed.
     pub statements: usize,
@@ -391,78 +548,86 @@ pub const LOG_ROWS: usize = 200;
 ///
 /// # Errors
 ///
-/// Returns [`DuckError`] on parameter binding or statement execution failure.
-pub fn run_script(conn: &Connection, sql: &str, params: &Params) -> DuckResult<ScriptLog> {
+/// Returns [`ScriptError`] on parameter binding or statement execution failure.
+pub fn run_script(conn: &Connection, sql: &str, params: &Params) -> Result<ScriptLog, ScriptError> {
     run_script_profiled(conn, sql, params, None)
+}
+
+static PROFILE_FILES: AtomicU64 = AtomicU64::new(0);
+
+fn prints(statement: &str) -> bool {
+    let head = statement.trim_start().to_ascii_lowercase();
+    !["copy", "set ", "create", "insert", "drop"]
+        .iter()
+        .any(|quiet| head.starts_with(quiet))
+}
+
+fn stringify(batches: &[arrow::record_batch::RecordBatch]) -> Vec<Vec<String>> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.num_rows()).map(move |r| {
+                b.columns()
+                    .iter()
+                    .map(|c| arrow::util::display::array_value_to_string(c, r).unwrap_or_default())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .take(LOG_ROWS)
+        .collect()
+}
+
+fn run_statement(conn: &Connection, stmt: &str, log: &mut ScriptLog) -> Result<(), ScriptError> {
+    let mut prepared = conn.prepare(stmt).map_err(script_err(stmt))?;
+    let batches = prepared.stream_arrow([]).map_err(script_err(stmt))?;
+    let mut kept = Vec::new();
+    let mut rows = 0usize;
+    for b in batches {
+        let b = b.map_err(script_err(stmt))?;
+        if rows < LOG_ROWS {
+            rows = rows.saturating_add(b.num_rows());
+            kept.push(b);
+        }
+    }
+    if prints(stmt) && !kept.is_empty() {
+        let table = arrow::util::pretty::pretty_format_batches(&kept)
+            .map_err(script_caused(ScriptKind::Statement(shorten(stmt))))?;
+        log.text.push_str(&table.to_string());
+        log.text.push('\n');
+        log.last_rows = stringify(&kept);
+    }
+    Ok(())
 }
 
 /// Executes `sql` statement-by-statement on `conn`, optionally collecting statement profiles.
 ///
 /// # Errors
 ///
-/// Returns [`DuckError`] on parameter binding, statement execution, or formatting failure.
+/// Returns [`ScriptError`] on parameter binding, statement execution, or formatting failure.
 pub fn run_script_profiled(
     conn: &Connection,
     sql: &str,
     params: &Params,
     mut profile: Option<&mut Vec<super::obs::StmtProfile>>,
-) -> DuckResult<ScriptLog> {
+) -> Result<ScriptLog, ScriptError> {
     bind_params(conn, params)?;
     let mut log = ScriptLog::default();
     let prof_file = std::env::temp_dir().join(format!(
-        "duckdb-profile-{}-{:p}.json",
+        "duckdb-profile-{}-{}.json",
         std::process::id(),
-        conn
+        PROFILE_FILES.fetch_add(1, Ordering::Relaxed)
     ));
     if profile.is_some() {
-        conn.execute_batch("SET enable_profiling = 'json'; SET profiling_coverage = 'ALL'")
-            .map_err(|e| sql_err("SET enable_profiling", &e))?;
+        let on = "SET enable_profiling = 'json'; SET profiling_coverage = 'ALL'; \
+                  SET profiling_output = ";
+        let on = format!("{on}{}", quote(&prof_file.display().to_string()));
+        conn.execute_batch(&on).map_err(script_err(&on))?;
     }
     for stmt in split_statements(sql) {
         if profile.is_some() {
-            let _ = std::fs::remove_file(&prof_file);
-            conn.execute_batch(&format!(
-                "SET profiling_output = {}",
-                quote(&prof_file.display().to_string())
-            ))
-            .map_err(|e| sql_err("SET profiling_output", &e))?;
+            discard(&prof_file);
         }
-        let mut prepared = conn.prepare(&stmt).map_err(|e| sql_err(&stmt, &e))?;
-        let batches = prepared.stream_arrow([]).map_err(|e| sql_err(&stmt, &e))?;
-        let mut kept = Vec::new();
-        let mut rows = 0usize;
-        let head = stmt.trim_start().to_ascii_lowercase();
-        let prints = !(head.starts_with("copy")
-            || head.starts_with("set ")
-            || head.starts_with("create")
-            || head.starts_with("insert")
-            || head.starts_with("drop"));
-        for b in batches {
-            let b = b.map_err(|e| sql_err(&stmt, &e))?;
-            if rows < LOG_ROWS {
-                rows += b.num_rows();
-                kept.push(b);
-            }
-        }
-        if prints && kept.iter().any(|b| b.num_columns() > 0 && b.num_rows() > 0) {
-            let table = arrow::util::pretty::pretty_format_batches(&kept)
-                .map_err(|e| DuckError::Io(e.to_string()))?;
-            log.text.push_str(&table.to_string());
-            log.text.push('\n');
-            log.last_rows = kept
-                .iter()
-                .flat_map(|b| {
-                    (0..b.num_rows()).map(move |r| {
-                        (0..b.num_columns())
-                            .map(|c| {
-                                arrow::util::display::array_value_to_string(b.column(c), r)
-                                    .unwrap_or_default()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-        }
+        run_statement(conn, &stmt, &mut log)?;
         if let Some(out) = profile.as_deref_mut()
             && let Some(json) = std::fs::read(&prof_file)
                 .ok()
@@ -470,11 +635,12 @@ pub fn run_script_profiled(
         {
             out.extend(super::obs::parse_profile(log.statements, &json));
         }
-        log.statements += 1;
+        log.statements = log.statements.saturating_add(1);
     }
     if profile.is_some() {
-        let _ = std::fs::remove_file(&prof_file);
-        let _ = conn.execute_batch("PRAGMA disable_profiling");
+        discard(&prof_file);
+        let off = "PRAGMA disable_profiling";
+        conn.execute_batch(off).map_err(script_err(off))?;
     }
     Ok(log)
 }
@@ -483,10 +649,14 @@ pub fn run_script_profiled(
 ///
 /// # Errors
 ///
-/// Returns [`DuckError::Io`] if the file cannot be read, or any [`DuckError`] from [`run_script`].
-pub fn run_script_file(conn: &Connection, path: &Path, params: &Params) -> DuckResult<ScriptLog> {
+/// Returns [`ScriptError`] if the file cannot be read, or from [`run_script`].
+pub fn run_script_file(
+    conn: &Connection,
+    path: &Path,
+    params: &Params,
+) -> Result<ScriptLog, ScriptError> {
     let sql = std::fs::read_to_string(path)
-        .map_err(|e| DuckError::Io(format!("{}: {e}", path.display())))?;
+        .map_err(script_caused(ScriptKind::Read(path.to_path_buf())))?;
     run_script(conn, &sql, params)
 }
 
@@ -494,18 +664,19 @@ pub fn run_script_file(conn: &Connection, path: &Path, params: &Params) -> DuckR
 ///
 /// # Errors
 ///
-/// Returns [`DuckError`] if preparing, executing, or handling a batch fails.
-pub fn stream_batches(
+/// Returns [`QueryError`] (converted into `E`) if preparing or executing fails, or the error
+/// `each` returns.
+pub fn stream_batches<E: From<QueryError>>(
     conn: &Connection,
     sql: &str,
-    mut each: impl FnMut(arrow::record_batch::RecordBatch) -> DuckResult<()>,
-) -> DuckResult<usize> {
-    let mut stmt = conn.prepare(sql).map_err(|e| sql_err(sql, &e))?;
-    let batches = stmt.stream_arrow([]).map_err(|e| sql_err(sql, &e))?;
-    let mut rows = 0;
+    mut each: impl FnMut(arrow::record_batch::RecordBatch) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut stmt = conn.prepare(sql).map_err(query_err(sql))?;
+    let batches = stmt.stream_arrow([]).map_err(query_err(sql))?;
+    let mut rows = 0usize;
     for b in batches {
-        let b = b.map_err(|e| sql_err(sql, &e))?;
-        rows += b.num_rows();
+        let b = b.map_err(query_err(sql))?;
+        rows = rows.saturating_add(b.num_rows());
         each(b)?;
     }
     Ok(rows)
@@ -515,16 +686,17 @@ pub fn stream_batches(
 ///
 /// # Errors
 ///
-/// Returns [`DuckError::Io`] for invalid compression names, or [`DuckError::Sql`] on query
-/// failure (removing any partial output file).
+/// Returns [`CopyError`] for an invalid compression name, or on query failure (removing any
+/// partial output file).
 pub fn copy_to_parquet(
     conn: &Connection,
     select: &str,
     path: &Path,
     compression: &str,
-) -> DuckResult<usize> {
+) -> Result<usize, CopyError> {
     if !compression.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(DuckError::Io(format!("bad compression {compression:?}")));
+        let kind = CopyKind::Compression(compression.to_string());
+        return Err(CopyError::new(kind));
     }
     let sql = format!(
         "COPY ({select}) TO {} (FORMAT parquet, COMPRESSION {compression})",
@@ -533,8 +705,8 @@ pub fn copy_to_parquet(
     let n = conn
         .query_row(&sql, [], |r| r.get::<_, i64>(0))
         .map_err(|e| {
-            let _ = std::fs::remove_file(path);
-            sql_err(&sql, &e)
+            discard(path);
+            CopyError::caused_by(CopyKind::Statement(shorten(&sql)), e)
         })?;
     Ok(usize::try_from(n).unwrap_or(0))
 }
@@ -570,25 +742,22 @@ fn json_of(v: duckdb::types::ValueRef<'_>) -> serde_json::Value {
 ///
 /// # Errors
 ///
-/// Returns [`DuckError::Sql`] if preparing or reading rows fails.
+/// Returns [`QueryError`] if preparing or reading rows fails.
 pub fn query_json_rows(
     conn: &Connection,
     sql: &str,
-) -> DuckResult<Vec<serde_json::Map<String, serde_json::Value>>> {
-    let mut stmt = conn.prepare(sql).map_err(|e| sql_err(sql, &e))?;
-    let mut rows = stmt.query([]).map_err(|e| sql_err(sql, &e))?;
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, QueryError> {
+    let mut stmt = conn.prepare(sql).map_err(query_err(sql))?;
+    let mut rows = stmt.query([]).map_err(query_err(sql))?;
     let names: Vec<String> = rows
         .as_ref()
         .map(duckdb::Statement::column_names)
         .unwrap_or_default();
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| sql_err(sql, &e))? {
+    while let Some(row) = rows.next().map_err(query_err(sql))? {
         let mut m = serde_json::Map::new();
         for (i, n) in names.iter().enumerate() {
-            m.insert(
-                n.clone(),
-                json_of(row.get_ref(i).map_err(|e| sql_err(sql, &e))?),
-            );
+            m.insert(n.clone(), json_of(row.get_ref(i).map_err(query_err(sql))?));
         }
         out.push(m);
     }
@@ -596,6 +765,7 @@ pub fn query_json_rows(
 }
 
 /// Active DuckDB connection and interrupt handle passed to [`run_session`] closures.
+#[non_exhaustive]
 pub struct Session<'a> {
     /// Open DuckDB connection.
     pub conn: &'a Connection,
@@ -603,99 +773,75 @@ pub struct Session<'a> {
     pub interrupt: Arc<InterruptHandle>,
 }
 
-#[cfg(target_os = "linux")]
+impl std::fmt::Debug for Session<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("conn", &self.conn)
+            .finish_non_exhaustive()
+    }
+}
+
 mod cwd {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard};
 
-    static CWD_FALLBACK: Mutex<()> = Mutex::new(());
+    static PROCESS_CWD: Mutex<()> = Mutex::new(());
 
-    pub struct Private {
+    pub(super) struct Entered {
         restore: Option<PathBuf>,
         _guard: Option<MutexGuard<'static, ()>>,
     }
 
-    impl Drop for Private {
+    impl Drop for Entered {
         fn drop(&mut self) {
             if let Some(p) = &self.restore {
-                let _ = std::env::set_current_dir(p);
+                // The previous directory may be gone; there is nowhere else to report it.
+                drop(std::env::set_current_dir(p));
             }
         }
     }
 
-    pub fn enter(dir: &Path) -> Result<Private, String> {
-        // SAFETY: unshare(2) with CLONE_FS only detaches the calling thread's filesystem attributes.
-        if unsafe { libc::unshare(libc::CLONE_FS) } == 0 {
-            std::env::set_current_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            return Ok(Private {
+    /// Changes this thread's working directory, or, where the platform or sandbox cannot, the
+    /// process's, one session at a time.
+    pub(super) fn enter(dir: &Path) -> std::io::Result<Entered> {
+        #[cfg(target_os = "linux")]
+        if nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS).is_ok() {
+            std::env::set_current_dir(dir)?;
+            return Ok(Entered {
                 restore: None,
                 _guard: None,
             });
         }
-        let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
-            let guard = CWD_FALLBACK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = std::env::current_dir().ok();
-            std::env::set_current_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            return Ok(Private {
-                restore: before,
-                _guard: Some(guard),
-            });
-        }
-        Err(format!("unshare: {err}"))
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod cwd {
-    use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, MutexGuard};
-
-    static CWD: Mutex<()> = Mutex::new(());
-
-    pub struct Private(Option<PathBuf>, #[allow(dead_code)] MutexGuard<'static, ()>);
-
-    impl Drop for Private {
-        fn drop(&mut self) {
-            if let Some(p) = &self.0 {
-                let _ = std::env::set_current_dir(p);
-            }
-        }
-    }
-
-    pub fn enter(dir: &Path) -> Result<Private, String> {
-        let guard = CWD
+        let guard = PROCESS_CWD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = std::env::current_dir().ok();
-        std::env::set_current_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        Ok(Private(before, guard))
+        let restore = std::env::current_dir().ok();
+        std::env::set_current_dir(dir)?;
+        Ok(Entered {
+            restore,
+            _guard: Some(guard),
+        })
     }
 }
 
-fn session_thread<T: Send>(
+fn enter_dir(dir: &Path) -> Result<cwd::Entered, SessionError> {
+    cwd::enter(dir)
+        .map_err(|e| SessionError::caused_by(SessionKind::Directory(dir.to_path_buf()), e))
+}
+
+/// Opens a connection on the current thread and hands it to `f`.
+fn open_session<T, E: From<SessionError>>(
     cfg: &DuckConfig,
-    on_open: impl FnOnce(Arc<InterruptHandle>) + Send,
-    f: impl FnOnce(&Session<'_>) -> DuckResult<T> + Send,
-) -> DuckResult<T> {
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let _cwd = match &cfg.dir {
-                Some(d) => Some(cwd::enter(d).map_err(DuckError::Io)?),
-                None => None,
-            };
-            let conn = connect(cfg)?;
-            let interrupt = conn.interrupt_handle();
-            on_open(Arc::clone(&interrupt));
-            f(&Session {
-                conn: &conn,
-                interrupt,
-            })
-        })
-        .join()
-        .unwrap_or_else(|_| Err(DuckError::Io("the DuckDB thread panicked".into())))
+    publish: impl FnOnce(Arc<InterruptHandle>),
+    f: impl FnOnce(&Session<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let _cwd = cfg.dir.as_deref().map(enter_dir).transpose()?;
+    let conn = connect(cfg).map_err(|e| SessionError::caused_by(SessionKind::Connect, e))?;
+    let interrupt = conn.interrupt_handle();
+    publish(Arc::clone(&interrupt));
+    f(&Session {
+        conn: &conn,
+        interrupt,
     })
 }
 
@@ -703,32 +849,43 @@ fn session_thread<T: Send>(
 ///
 /// # Errors
 ///
-/// Returns [`DuckError`] if opening the connection or running `f` fails.
-pub fn run_session_blocking<T: Send>(
+/// Returns [`SessionError`] (converted into `E`) if the session cannot be run or `f` panics, or
+/// the error `f` returns.
+pub fn run_session_blocking<T: Send, E: From<SessionError> + Send>(
     cfg: &DuckConfig,
-    f: impl FnOnce(&Session<'_>) -> DuckResult<T> + Send,
-) -> DuckResult<T> {
-    session_thread(cfg, |_| {}, f)
+    f: impl FnOnce(&Session<'_>) -> Result<T, E> + Send,
+) -> Result<T, E> {
+    std::thread::scope(|s| {
+        s.spawn(|| open_session(cfg, |_| {}, f))
+            .join()
+            .unwrap_or_else(|_| Err(SessionError::new(SessionKind::Panicked).into()))
+    })
 }
 
-struct StopOnDrop {
-    handle: Arc<Mutex<Option<Arc<InterruptHandle>>>>,
-    cancelled: Arc<AtomicBool>,
-    done: bool,
+#[derive(Default)]
+struct Cancel {
+    interrupt: Mutex<Option<Arc<InterruptHandle>>>,
+    cancelled: AtomicBool,
 }
+
+impl Cancel {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<InterruptHandle>>> {
+        self.interrupt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Interrupts the session when the future awaiting it is dropped.
+struct StopOnDrop(Arc<Cancel>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        if !self.done {
-            self.cancelled.store(true, Ordering::SeqCst);
-            if let Some(h) = self
-                .handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                h.interrupt();
-            }
+        // Also runs after completion, when there is nothing left to interrupt.
+        let slot = self.0.slot();
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        if let Some(h) = slot.as_ref() {
+            h.interrupt();
         }
     }
 }
@@ -738,43 +895,42 @@ impl Drop for StopOnDrop {
 ///
 /// # Errors
 ///
-/// Returns [`DuckError`] if opening the connection, running `f`, or joining the session thread
-/// fails.
-pub async fn run_session<T: Send + 'static>(
+/// Returns [`SessionError`] (converted into `E`) if the session cannot be run or `f` panics, or
+/// the error `f` returns.
+pub async fn run_session<T, E>(
     cfg: DuckConfig,
-    f: impl FnOnce(&Session<'_>, &AtomicBool) -> DuckResult<T> + Send + 'static,
-) -> DuckResult<T> {
-    let handle = Arc::new(Mutex::new(None));
-    let cancelled = Arc::new(AtomicBool::new(false));
+    f: impl FnOnce(&Session<'_>, &AtomicBool) -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<SessionError> + Send + 'static,
+{
+    let cancel = Arc::new(Cancel::default());
+    let _stop = StopOnDrop(Arc::clone(&cancel));
     let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let (handle, cancelled) = (Arc::clone(&handle), Arc::clone(&cancelled));
-        std::thread::spawn(move || {
-            let flag = Arc::clone(&cancelled);
-            let slot = Arc::clone(&handle);
-            let r = session_thread(
-                &cfg,
-                move |h| {
-                    *slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&h));
-                    if flag.load(Ordering::SeqCst) {
-                        h.interrupt();
-                    }
-                },
-                |s| f(s, &cancelled),
-            );
-            let _ = tx.send(r);
+    std::thread::spawn(move || {
+        let publish = |h| *cancel.slot() = Some(h);
+        let result = open_session(&cfg, publish, |s| {
+            // Dropped while the connection was opening: nobody is left to run this for.
+            let wanted = !cancel.cancelled.load(Ordering::SeqCst);
+            wanted.then(|| f(s, &cancel.cancelled)).transpose()
         });
+        if let Some(result) = result.transpose() {
+            // A dropped receiver means the caller no longer wants the result.
+            drop(tx.send(result));
+        }
+    });
+    // The sender is only dropped without sending when the thread unwinds.
+    rx.await
+        .unwrap_or_else(|_| Err(SessionError::new(SessionKind::Panicked).into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionError, SessionKind};
+
+    #[test]
+    fn a_session_that_could_not_connect_should_not_report_a_panic() {
+        assert!(!SessionError::new(SessionKind::Connect).is_panic());
     }
-    let mut stop = StopOnDrop {
-        handle,
-        cancelled,
-        done: false,
-    };
-    let r = rx
-        .await
-        .unwrap_or_else(|_| Err(DuckError::Io("the DuckDB thread vanished".into())));
-    stop.done = true;
-    r
 }

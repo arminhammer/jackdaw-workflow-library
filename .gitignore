@@ -1,5 +1,5 @@
 /target
-Cargo.lock
 *.swp
 .DS_Store
 /tools
+mutants.out*/

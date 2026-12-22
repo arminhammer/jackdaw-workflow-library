@@ -4,8 +4,8 @@
 //! When telemetry is inactive ([`active`] is `false`), no spans, sampler threads, or profiling
 //! queries are created.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use duckdb::Connection;
@@ -91,18 +91,16 @@ pub fn samplers_started() -> usize {
 /// Strips a trailing 15-hex-digit batch/cell suffix from a step name if present.
 #[must_use]
 pub fn step_base(name: &str) -> &str {
-    let b = name.as_bytes();
-    for i in 0..b.len() {
-        if b.get(i) == Some(&b'_')
-            && b.len() >= i + 16
-            && b.get(i + 1..i + 16)
-                .is_some_and(|slice| slice.iter().all(u8::is_ascii_hexdigit))
-            && b.get(i + 16).is_none_or(|c| *c == b'_')
-        {
-            return name.get(..i).unwrap_or(name);
-        }
-    }
-    name
+    let is_id = |part: &str| part.len() == 15 && part.bytes().all(|c| c.is_ascii_hexdigit());
+    // Cut before the first `_` that is followed by a whole 15-digit segment.
+    name.match_indices('_')
+        .find(|(at, _)| {
+            name.get(*at..)
+                .and_then(|tail| tail.split('_').nth(1))
+                .is_some_and(is_id)
+        })
+        .and_then(|(at, _)| name.get(..at))
+        .unwrap_or(name)
 }
 
 /// Samples current DuckDB memory usage and temporary spill bytes.
@@ -120,11 +118,10 @@ pub fn sample(conn: &Connection) -> (u64, u64) {
 }
 
 /// Background sampler polling DuckDB memory and spill on a cloned connection.
+#[derive(Debug)]
 pub struct Sampler {
-    stop: Arc<AtomicBool>,
-    mem: Arc<AtomicU64>,
-    spill: Arc<AtomicU64>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<(u64, u64)>,
 }
 
 impl Sampler {
@@ -136,41 +133,28 @@ impl Sampler {
         }
         let own = conn.try_clone().ok()?;
         SAMPLERS.fetch_add(1, Ordering::Relaxed);
-        let stop = Arc::new(AtomicBool::new(false));
-        let mem = Arc::new(AtomicU64::new(0));
-        let spill = Arc::new(AtomicU64::new(0));
-        let (stop_flag, mem_peak, spill_peak) =
-            (Arc::clone(&stop), Arc::clone(&mem), Arc::clone(&spill));
+        let (stop, stopped) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                let (cur_mem, cur_spill) = sample(&own);
-                mem_peak.fetch_max(cur_mem, Ordering::Relaxed);
-                spill_peak.fetch_max(cur_spill, Ordering::Relaxed);
-                let until = std::time::Instant::now() + SAMPLE_EVERY;
-                while !stop_flag.load(Ordering::Relaxed) && std::time::Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(10));
+            let mut peak = (0, 0);
+            loop {
+                let (mem, spill) = sample(&own);
+                peak = (mem.max(peak.0), spill.max(peak.1));
+                match stopped.recv_timeout(SAMPLE_EVERY) {
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => return peak,
                 }
             }
         });
-        Some(Self {
-            stop,
-            mem,
-            spill,
-            thread: Some(thread),
-        })
+        Some(Self { stop, thread })
     }
 
     /// Stops the sampler thread and returns peak `(memory_bytes, spill_bytes)`.
-    pub fn finish(mut self, conn: &Connection) -> (u64, u64) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-        let (a, b) = sample(conn);
-        (
-            self.mem.load(Ordering::Relaxed).max(a),
-            self.spill.load(Ordering::Relaxed).max(b),
-        )
+    #[must_use]
+    pub fn finish(self, conn: &Connection) -> (u64, u64) {
+        drop(self.stop);
+        let peak = self.thread.join().unwrap_or_default();
+        let (mem, spill) = sample(conn);
+        (mem.max(peak.0), spill.max(peak.1))
     }
 }
 
@@ -196,6 +180,7 @@ pub fn parquet_rows(conn: &Connection, outputs: &[String]) -> u64 {
 
 /// A physical operator entry from DuckDB's JSON query profile.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Operator {
     /// Operator type name (e.g. `HASH_JOIN`).
     pub name: String,
@@ -247,6 +232,7 @@ pub fn top_operators(profile: &serde_json::Value) -> Vec<Operator> {
 
 /// Parsed DuckDB JSON profile for a single SQL statement.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct StmtProfile {
     /// Zero-based statement index within the script.
     pub statement: usize,
@@ -289,6 +275,7 @@ pub fn parse_profile(statement: usize, json: &serde_json::Value) -> Option<StmtP
 
 /// Aggregated profile metrics across all statements in a SQL step.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct StepProfile {
     /// Total CPU seconds.
     pub cpu_s: f64,
@@ -315,9 +302,9 @@ impl StepProfile {
             wall_s: a.wall_s + s.wall_s,
             peak_buffer_bytes: a.peak_buffer_bytes.max(s.peak_buffer_bytes),
             peak_temp_bytes: a.peak_temp_bytes.max(s.peak_temp_bytes),
-            bytes_read: a.bytes_read + s.bytes_read,
-            bytes_written: a.bytes_written + s.bytes_written,
-            rows_scanned: a.rows_scanned + s.rows_scanned,
+            bytes_read: a.bytes_read.saturating_add(s.bytes_read),
+            bytes_written: a.bytes_written.saturating_add(s.bytes_written),
+            rows_scanned: a.rows_scanned.saturating_add(s.rows_scanned),
         })
     }
 
@@ -362,7 +349,8 @@ pub fn step_span(step: &str, dir: &std::path::Path, memory: Option<&str>) -> tra
 /// Emits step-level DuckDB metrics.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "metric gauges/histograms represent byte counts as f64"
+    clippy::as_conversions,
+    reason = "histograms take f64 and there is no lossless u64 conversion"
 )]
 pub fn step_metrics(step: &str, seconds: f64, mem: u64, spill: u64, profile: &StepProfile) {
     let s = step_base(step).to_string();

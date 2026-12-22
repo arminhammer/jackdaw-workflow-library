@@ -1,31 +1,27 @@
 //! A range-capable HTTP server that can stall mid-body, and the steps for the resume scenarios.
-#![allow(
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cucumber::{given, then, when};
-use jackdaw_workflow_library::fetch::{FetchError, FetchSpec, fetch_file};
+use jackdaw_workflow_library::fetch::{FetchSpec, fetch_file};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::steps::LibraryWorld;
+use crate::steps::{Failure, LibraryWorld};
 
 /// State of the range-capable server of one scenario.
-pub struct Ranged {
+#[derive(Debug)]
+pub(crate) struct Ranged {
     url: String,
     body: Arc<Vec<u8>>,
     /// bytes sent before a response stalls (0: never)
     stall_after: Arc<AtomicUsize>,
     /// the start of every ranged or whole `GET`
     starts: Arc<Mutex<Vec<usize>>>,
-    last: Option<Result<(), FetchError>>,
+    last: Option<Result<(), Failure>>,
 }
 
 async fn answer(
@@ -58,7 +54,7 @@ async fn answer(
         let header = format!(
             "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
-        let _ = socket.write_all(header.as_bytes()).await;
+        drop(socket.write_all(header.as_bytes()).await);
         return;
     }
     let status = if range.is_some() {
@@ -74,19 +70,19 @@ async fn answer(
         "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         part.len()
     );
-    let _ = socket.write_all(header.as_bytes()).await;
+    drop(socket.write_all(header.as_bytes()).await);
     if head {
         return;
     }
     let stall = stall_after.load(Ordering::SeqCst);
     if stall > 0 && stall < part.len() {
-        let _ = socket.write_all(&part[..stall]).await;
-        let _ = socket.flush().await;
+        drop(socket.write_all(&part[..stall]).await);
+        drop(socket.flush().await);
         tokio::time::sleep(Duration::from_secs(30)).await;
     } else {
-        let _ = socket.write_all(part).await;
+        drop(socket.write_all(part).await);
     }
-    let _ = socket.shutdown().await;
+    drop(socket.shutdown().await);
 }
 
 async fn serve(size: usize, stall: usize) -> Ranged {
@@ -110,7 +106,7 @@ async fn serve(size: usize, stall: usize) -> Ranged {
     }
 }
 
-fn ranged(world: &mut LibraryWorld) -> &mut Ranged {
+const fn ranged(world: &mut LibraryWorld) -> &mut Ranged {
     world.ranged.as_mut().expect("ranged server")
 }
 
@@ -120,7 +116,12 @@ async fn run(world: &mut LibraryWorld, rel: &str, change: impl FnOnce(&mut Fetch
     let mut spec = FetchSpec::new(server.url.clone(), dest);
     spec.timeout_s = 20.0;
     change(&mut spec);
-    server.last = Some(fetch_file(&spec).await.map(|_| ()));
+    server.last = Some(
+        fetch_file(&spec)
+            .await
+            .map(drop)
+            .map_err(|e| Failure::of_fetch(&e)),
+    );
 }
 
 fn digest(body: &[u8]) -> String {
@@ -189,7 +190,10 @@ async fn mirrored(world: &mut LibraryWorld, rel: String) {
 #[then(regex = r"^the fetch fails with a retryable error$")]
 fn retryable(world: &mut LibraryWorld) {
     let last = ranged(world).last.clone().expect("a fetch");
-    assert!(matches!(last, Err(FetchError::Retryable(_))), "{last:?}");
+    assert!(
+        matches!(&last, Err(failure) if failure.flags.contains(&"retryable")),
+        "{last:?}"
+    );
 }
 
 #[then(regex = r"^the ranged fetch fails with a checksum error$")]
@@ -203,7 +207,7 @@ fn checksum(world: &mut LibraryWorld) {
 async fn holds(world: &mut LibraryWorld, rel: String) {
     let path = world.work_dir().join(rel);
     let server = ranged(world);
-    assert_eq!(server.last, Some(Ok(())));
+    assert!(matches!(server.last, Some(Ok(()))), "{:?}", server.last);
     let body = server.body.clone();
     let got = tokio::fs::read(path).await.expect("read");
     assert!(

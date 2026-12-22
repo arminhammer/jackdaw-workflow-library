@@ -1,6 +1,6 @@
 [package]
 name = "jackdaw-workflow-library"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -22,9 +22,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 # Resumable, multi-source HTTP(S) and local file download workflows backed by gosh-dl.
-fetch = ["dep:gosh-dl", "dep:jackdaw-wf", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:url"]
+fetch = ["dep:gosh-dl", "dep:jackdaw-wf", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:tokio", "dep:tracing", "dep:url"]
 # In-process DuckDB SQL step workflows, @NAME@ templates, and Arrow batch streaming (links prebuilt libduckdb unless duckdb-bundled is enabled).
-duckdb = ["dep:anyhow", "dep:duckdb", "dep:jackdaw-wf", "dep:libc", "dep:metrics", "dep:regex", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:tracing"]
+duckdb = ["dep:arrow-array", "dep:duckdb", "dep:jackdaw-wf", "dep:metrics", "dep:nix", "dep:regex", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tracing"]
 # Compile DuckDB from source into the binary (self-contained; ~3-15 minutes cold).
 duckdb-bundled = ["duckdb?/bundled", "duckdb?/parquet", "duckdb?/json"]
 # Slicing workflows driving an OrcaSlicer MCP server, G-code guards, and the bundled `orca-mcp` server.
@@ -35,11 +35,11 @@ solidcraft = ["dep:jackdaw-wf", "dep:rmcp", "dep:serde", "dep:serde_json", "dep:
 full = ["fetch", "duckdb", "slicer", "solidcraft"]
 
 [dependencies]
-anyhow = { version = "1.0", optional = true }
+# Only to enable `chrono-tz`: without it, results in a named time zone (DuckDB's default) cannot be rendered.
+arrow-array = { version = "60", features = ["chrono-tz"], optional = true }
 duckdb = { version = "=1.20000.2", features = ["vtab-arrow"], optional = true }
 gosh-dl = { version = "0.6.3", default-features = false, features = ["http"], optional = true }
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"], optional = true }
-libc = { version = "0.2", optional = true }
 metrics = { version = "0.24", optional = true }
 regex = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
@@ -54,16 +54,26 @@ tracing = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["sched"], optional = true }
+
 [dev-dependencies]
 cucumber = "0.23"
+duckdb = "=1.20000.2"
 futures = "0.3"
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"] }
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
+libc = "0.2"
+metrics = "0.24"
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+seccompiler = "0.5"
 serde_json = "1"
 sha2 = "0.10"
+temp-env = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
-tracing-subscriber = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [[bin]]
@@ -71,30 +81,58 @@ name = "orca-mcp"
 required-features = ["slicer"]
 
 [[test]]
-name = "bdd"
+name = "features"
 harness = false
 required-features = ["full"]
 
 [lints.rust]
-future_incompatible = { level = "warn", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
 nonstandard_style = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
 missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+# Duplicate transitive dependencies are usually outside this workspace's control.
+multiple_crate_versions = "allow"
+# Contradicts `unreachable_pub`, which is denied above.
+redundant_pub_crate = "allow"
+
+# Panic prevention
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+panic_in_result_fn = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
 indexing_slicing = "deny"
-fallible_impl_from = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+
+# Types
+as_conversions = "deny"
+arithmetic_side_effects = "deny"
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
 wildcard_enum_match_arm = "deny"
 unneeded_field_pattern = "deny"
 fn_params_excessive_bools = "deny"
-must_use_candidate = "deny"
-redundant_clone = "deny"
-needless_collect = "deny"
-large_enum_variant = "deny"
+
+# Errors must not be dropped or flattened
+map_err_ignore = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+
+# Overrides must be `#[expect]` with a reason
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 
 # DuckDB 2.0.0 enables D_ASSERT when libduckdb-sys has debug info, which aborts on allocator accounting.
 [profile.dev.package.libduckdb-sys]

@@ -16,6 +16,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::error::Elapsed;
 
 use super::archive::{self, SliceInfoPatch};
 use super::guard::{self, GuardLevel};
@@ -24,6 +25,7 @@ use super::presets::{Kind, Presets, first_string};
 /// Arguments of the `slice` tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SliceArgs {
     /// Absolute path of the model (`.stl`, `.3mf`, `.step`, `.stp`).
     pub model_path: PathBuf,
@@ -54,6 +56,7 @@ const LOG_TAIL: usize = 2000;
 
 /// The server: how to run the slicer and where its presets are.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OrcaServer {
     /// `OrcaSlicer` program, followed by any fixed leading arguments (for a wrapper such as
     /// `flatpak run <app>`).
@@ -62,12 +65,25 @@ pub struct OrcaServer {
     pub presets: Presets,
 }
 
+impl OrcaServer {
+    /// A server that runs `slicer` (the program and its fixed leading arguments) on `presets`.
+    #[must_use]
+    pub const fn new(slicer: Vec<String>, presets: Presets) -> Self {
+        Self { slicer, presets }
+    }
+}
+
 /// Resolved presets on disk, ready for the slicer.
 struct Prepared {
     settings: String,
     filament_file: PathBuf,
     bed_type: Option<String>,
     patch: SliceInfoPatch,
+}
+
+/// The error of a slicer run that did not finish within `timeout_s`.
+fn timed_out(timeout_s: u64) -> impl FnOnce(Elapsed) -> String {
+    move |_| format!("the slicer timed out after {timeout_s}s")
 }
 
 fn tail(bytes: &[u8]) -> String {
@@ -171,7 +187,7 @@ impl OrcaServer {
         let run =
             tokio::time::timeout(Duration::from_secs(args.timeout_s.max(1)), command.output())
                 .await
-                .map_err(|_| format!("the slicer timed out after {}s", args.timeout_s))?
+                .map_err(timed_out(args.timeout_s))?
                 .map_err(|e| format!("could not run the slicer {program}: {e}"))?;
         let produced = results.join(name);
         if run.status.success() && produced.is_file() {

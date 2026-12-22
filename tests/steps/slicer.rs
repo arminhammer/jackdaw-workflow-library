@@ -1,9 +1,4 @@
 //! BDD step definitions for `slicer` workflows.
-#![allow(
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::needless_pass_by_value
-)]
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -24,7 +19,7 @@ const FILAMENT: &str = "Fake PLA";
 
 /// Per-scenario slicer state.
 #[derive(Debug, Default)]
-pub struct SlicerState {
+pub(crate) struct SlicerState {
     model: Option<PathBuf>,
     server: Option<ServerCommand>,
     profiles: Option<PathBuf>,
@@ -170,18 +165,15 @@ fn given_fake_cli(world: &mut LibraryWorld, mode: String) {
 }
 
 fn spec(world: &mut LibraryWorld, ams_slot: u8) -> SliceSpec {
-    SliceSpec {
-        server: world.slicer.server.clone().expect("server"),
-        model: world.slicer.model.clone().expect("model"),
-        output: output_path(world),
-        machine: MACHINE.into(),
-        process: PROCESS.into(),
-        filament: FILAMENT.into(),
+    let mut spec = SliceSpec::new(
+        world.slicer.server.clone().expect("server"),
+        world.slicer.model.clone().expect("model"),
+        output_path(world),
+        (MACHINE, PROCESS, FILAMENT),
         ams_slot,
-        filament_type: None,
-        bed_type: None,
-        timeout_s: 60,
-    }
+    );
+    spec.timeout_s = 60;
+    spec
 }
 
 async fn run(world: &mut LibraryWorld, spec: SliceSpec) {

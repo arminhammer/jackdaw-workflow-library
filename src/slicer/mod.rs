@@ -28,18 +28,19 @@
 //!     "--profiles".into(),
 //!     "/opt/OrcaSlicer/resources/profiles/BBL".into(),
 //! ];
-//! let spec = SliceSpec {
+//! let mut spec = SliceSpec::new(
 //!     server,
-//!     model: "part.stl".into(),
-//!     output: "out/part.gcode.3mf".into(),
-//!     machine: "Bambu Lab A1 mini 0.4 nozzle".into(),
-//!     process: "0.20mm Standard @BBL A1M".into(),
-//!     filament: "Bambu PLA Basic @BBL A1M".into(),
-//!     ams_slot: 1,
-//!     filament_type: Some("PLA".into()),
-//!     bed_type: None, // A1 mini: "Textured PEI Plate"
-//!     timeout_s: 600,
-//! };
+//!     "part.stl",
+//!     "out/part.gcode.3mf",
+//!     (
+//!         "Bambu Lab A1 mini 0.4 nozzle",
+//!         "0.20mm Standard @BBL A1M",
+//!         "Bambu PLA Basic @BBL A1M",
+//!     ),
+//!     1,
+//! );
+//! spec.filament_type = Some("PLA".into());
+//! // A1 mini: spec.bed_type = Some("Textured PEI Plate".into());
 //! let sliced = ctx.run(SliceModel::run, &spec).await?;
 //! println!("{} s, {} g", sliced.estimate.print_time_s, sliced.estimate.filament_g);
 //! # Ok(())
