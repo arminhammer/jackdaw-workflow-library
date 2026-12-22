@@ -38,7 +38,7 @@ full = ["fetch", "duckdb", "slicer", "solidcraft"]
 # Only to enable `chrono-tz`: without it, results in a named time zone (DuckDB's default) cannot be rendered.
 arrow-array = { version = "60", features = ["chrono-tz"], optional = true }
 duckdb = { version = "=1.20000.2", features = ["vtab-arrow"], optional = true }
-gosh-dl = { version = "0.6.3", default-features = false, features = ["http"], optional = true }
+gosh-dl = { version = "0.7.0", default-features = false, features = ["http"], optional = true }
 jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"], optional = true }
 metrics = { version = "0.24", optional = true }
 regex = { version = "1", optional = true }
