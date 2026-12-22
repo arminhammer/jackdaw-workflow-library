@@ -39,7 +39,7 @@ full = ["fetch", "duckdb", "slicer", "solidcraft"]
 arrow-array = { version = "60", features = ["chrono-tz"], optional = true }
 duckdb = { version = "=1.20000.2", features = ["vtab-arrow"], optional = true }
 gosh-dl = { version = "0.7.0", default-features = false, features = ["http"], optional = true }
-jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"], optional = true }
+jackdaw-wf = { version = "0.4.0", default-features = false, features = ["redb"], optional = true }
 metrics = { version = "0.24", optional = true }
 regex = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
@@ -61,7 +61,7 @@ nix = { version = "0.31", default-features = false, features = ["sched"], option
 cucumber = "0.23"
 duckdb = "=1.20000.2"
 futures = "0.3"
-jackdaw-wf = { version = "0.3.0", default-features = false, features = ["redb"] }
+jackdaw-wf = { version = "0.4.0", default-features = false, features = ["redb"] }
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
 libc = "0.2"
 metrics = "0.24"
