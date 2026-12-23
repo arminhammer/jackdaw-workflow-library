@@ -55,7 +55,7 @@ url = { version = "2", optional = true }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["sched"], optional = true }
+nix = { version = "0.32", default-features = false, features = ["sched"], optional = true }
 
 [dev-dependencies]
 cucumber = "0.23"
